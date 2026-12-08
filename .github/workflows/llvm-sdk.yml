@@ -1,0 +1,88 @@
+name: LLVM SDK
+
+on:
+  workflow_call:
+    outputs:
+      artifact-name:
+        description: Validated LLVM SDK archive, checksum and provenance
+        value: ${{ jobs.llvm.outputs.artifact-name }}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llvm:
+    name: Prepare LLVM SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      artifact-name: ${{ steps.package.outputs.artifact-name }}
+    env:
+      LLVM_INSTALL_PREFIX: ${{ github.workspace }}/../minotaur-llvm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Restore LLVM SDK
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_INSTALL_PREFIX }}
+          key: llvm-ubuntu-24.04-${{ runner.arch }}-sdk-v1-${{ hashFiles('.github/llvm-revision', '.github/scripts/build-llvm.sh') }}
+
+      - name: Install LLVM build dependencies
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-13 g++-13 ninja-build python3-venv
+          python3 -m venv "${RUNNER_TEMP}/minotaur-cmake"
+          "${RUNNER_TEMP}/minotaur-cmake/bin/python" -m pip install --no-cache-dir cmake==3.31.10
+          echo "${RUNNER_TEMP}/minotaur-cmake/bin" >> "${GITHUB_PATH}"
+
+      - name: Build LLVM SDK on cache miss
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build-llvm.sh
+
+      - name: Validate LLVM SDK
+        run: bash .github/scripts/validate-llvm.sh "${LLVM_INSTALL_PREFIX}" .github/llvm-revision
+
+      - name: Cache LLVM SDK
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LLVM_INSTALL_PREFIX }}
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
+      - name: Package LLVM SDK
+        id: package
+        env:
+          SDK_ARTIFACT_NAME: llvm-sdk-ubuntu-24.04-${{ runner.arch }}
+          SDK_CACHE_KEY: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+        run: |
+          SDK_ARTIFACT_DIR="${RUNNER_TEMP}/llvm-sdk-artifact"
+          mkdir -p "${SDK_ARTIFACT_DIR}"
+          LLVM_REVISION="$(cat "${LLVM_INSTALL_PREFIX}/llvm-revision.txt")"
+          for project in llvm clang; do
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://raw.githubusercontent.com/llvm/llvm-project/${LLVM_REVISION}/${project}/LICENSE.TXT" \
+              -o "${SDK_ARTIFACT_DIR}/LICENSE-${project}.TXT"
+          done
+          tar -czf "${SDK_ARTIFACT_DIR}/llvm-sdk.tar.gz" \
+            -C "${LLVM_INSTALL_PREFIX}" . \
+            -C "${SDK_ARTIFACT_DIR}" LICENSE-llvm.TXT LICENSE-clang.TXT
+          cd "${SDK_ARTIFACT_DIR}"
+          sha256sum llvm-sdk.tar.gz > llvm-sdk.tar.gz.sha256
+          printf 'llvm_revision=%s\ncache_key=%s\nproducer_commit=%s\n' \
+            "${LLVM_REVISION}" \
+            "${SDK_CACHE_KEY}" "${GITHUB_SHA}" > llvm-sdk-manifest.txt
+          echo "artifact-name=${SDK_ARTIFACT_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload LLVM SDK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact-name }}
+          path: ${{ runner.temp }}/llvm-sdk-artifact/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

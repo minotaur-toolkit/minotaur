@@ -33,27 +33,8 @@ echo "CMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
 echo "Z3_PREFIX=${Z3_PREFIX:-<system/default>}"
 
 echo "=== Using prebuilt LLVM at ${LLVM_BUILD_DIR} ==="
-for tool in llvm-config clang clang++ opt llvm-mca llvm-as llvm-dis llvm-link FileCheck; do
-  if [ ! -x "${LLVM_BUILD_DIR}/bin/${tool}" ]; then
-    echo "Missing LLVM tool: ${LLVM_BUILD_DIR}/bin/${tool}" >&2
-    exit 1
-  fi
-done
-if [ "$("${LLVM_BUILD_DIR}/bin/llvm-config" --has-rtti)" != YES ]; then
-  echo "Alive2 requires an LLVM SDK with RTTI enabled" >&2
-  exit 1
-fi
+bash "${ROOT_DIR}/.github/scripts/validate-llvm.sh" "${LLVM_BUILD_DIR}"
 LLVM_CMAKE_DIR="$("${LLVM_BUILD_DIR}/bin/llvm-config" --cmakedir)"
-# llvm-config has no --has-eh option; check the SDK's exported build setting.
-if ! grep -Eq '^set\(LLVM_ENABLE_EH (ON|TRUE|1)\)' "${LLVM_CMAKE_DIR}/LLVMConfig.cmake"; then
-  echo "Alive2 requires an LLVM SDK with exception handling enabled" >&2
-  exit 1
-fi
-if ldd "${LLVM_BUILD_DIR}/bin/opt" | grep 'libz3' > /dev/null; then
-  echo "LLVM already loads Z3, which can override the version linked by online.so; use the CI LLVM SDK" >&2
-  exit 1
-fi
-"${LLVM_BUILD_DIR}/bin/llvm-config" --version
 
 echo "=== Ensuring Alive2 is built at ${ALIVE2_BUILD_DIR} ==="
 if [[ ! "${ALIVE2_REVISION}" =~ ^[0-9a-f]{40}$ ]]; then

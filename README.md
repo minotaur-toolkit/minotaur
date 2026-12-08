@@ -80,10 +80,27 @@ To run the test suite, use
 
 ### LLVM in CI
 
-The Ubuntu CI jobs reuse an installed LLVM SDK from the Actions cache. A single
-preparation job builds it when the cache is missing; the GCC 13/14 and Clang 18/19
-jobs then build Alive2 and Minotaur against the same SDK. macOS is not in the CI
-matrix. The separate Docker workflow still builds the patched LLVM in `Dockerfile`.
+The reusable `.github/workflows/llvm-sdk.yml` workflow restores an installed LLVM
+SDK from the Actions cache and builds it only on a cache miss. It validates the
+SDK and uploads a `llvm-sdk-ubuntu-24.04-X64` artifact containing a tar archive,
+SHA256 checksum, LLVM/Clang licenses and source/cache provenance. Artifacts are
+retained for 30 days.
+The GCC 13/14 and Clang 18/19 jobs download and verify that same archive before
+building Alive2 and Minotaur. macOS is not in the CI matrix. The separate Docker
+workflow still builds the patched LLVM in `Dockerfile`.
+
+Another workflow in this repository can reuse the preparation job:
+
+```yaml
+jobs:
+  llvm:
+    uses: ./.github/workflows/llvm-sdk.yml
+```
+
+Dependent jobs can download its `needs.llvm.outputs.artifact-name` using
+`actions/download-artifact@v4`; see `build.yml` for the checksum and extraction
+steps. The cache is an optimization: an eviction causes a rebuild, while the
+artifact lets every job in a run consume the exact package that was validated.
 
 The tested LLVM and Alive2 commits are pinned in `.github/llvm-revision` and
 `.github/alive2-revision`. Update these together when testing newer upstream code.
@@ -97,9 +114,29 @@ replace this SDK without rebuilding LLVM.
 Do not substitute an LLVM package that loads a different Z3. The tested
 apt.llvm.org LLVM 24 package has exception handling disabled and loads Ubuntu's
 Z3 4.8.12 before `online.so`; its symbols then override the Z3 5.5 library linked by
-Minotaur. The CI build script rejects such installations. To use the cached SDK
-locally, set `LLVM_BUILD_DIR` to its installation prefix when running
-`.github/scripts/build.sh`.
+Minotaur. The shared `.github/scripts/validate-llvm.sh` check rejects such
+installations and checks that every required tool can run.
+
+To reuse a CI SDK locally on Ubuntu 24.04 x86_64, choose a run whose SDK preparation
+job succeeded and replace `RUN_ID` below. Extract into an empty installation
+directory; the archive preserves executable permissions and library symlinks.
+The revision check ensures the SDK matches this checkout.
+
+```bash
+gh run download RUN_ID --repo minotaur-toolkit/minotaur \
+  --name llvm-sdk-ubuntu-24.04-X64 --dir llvm-sdk-download
+(cd llvm-sdk-download && sha256sum --check llvm-sdk.tar.gz.sha256)
+LLVM_SDK_DIR="$HOME/.local/opt/minotaur-llvm-$(cat .github/llvm-revision)"
+mkdir -p "$HOME/.local/opt"
+mkdir "$LLVM_SDK_DIR"
+tar -xzf llvm-sdk-download/llvm-sdk.tar.gz -C "$LLVM_SDK_DIR"
+bash .github/scripts/validate-llvm.sh "$LLVM_SDK_DIR" .github/llvm-revision
+LLVM_BUILD_DIR="$LLVM_SDK_DIR" Z3_PREFIX="$HOME/z3/install" \
+  bash .github/scripts/build.sh
+```
+
+Z3 5.5, Alive2's build dependencies and a C++ compiler are still required locally;
+they are not included in the LLVM SDK.
 
 ## Use Minotaur
 
