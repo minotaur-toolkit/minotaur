@@ -4,7 +4,6 @@ FROM ubuntu:24.04
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
       build-essential \
-      cmake \
       git \
       libgtest-dev \
       libhiredis-dev \
@@ -12,13 +11,19 @@ RUN apt-get update -qq && \
       libredis-perl \
       ninja-build \
       python3 \
+      python3-venv \
       re2c \
       redis-server \
       sudo \
     && rm -rf /var/lib/apt/lists/*
 
+# Current LLVM requires a newer CMake than Ubuntu 24.04 packages.
+RUN python3 -m venv /opt/cmake && \
+    /opt/cmake/bin/python -m pip install --no-cache-dir cmake==3.31.10
+ENV PATH="/opt/cmake/bin:${PATH}"
+
 # Build and install Z3 from source (pinned tag).
-ARG Z3_TAG=z3-4.15.4
+ARG Z3_TAG=z3-5.5.0
 RUN git clone --depth 1 --branch ${Z3_TAG} \
       https://github.com/Z3Prover/z3.git /tmp/z3 && \
     cmake -S /tmp/z3 -B /tmp/z3/build -G Ninja \

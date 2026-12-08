@@ -26,7 +26,8 @@ done
 
 
 if [[ $SKIP == 0 ]]; then
-@LLVM_BINARY_DIR@/bin/opt -load-pass-plugin=@ONLINE_PASS@ \
+# Register Minotaur's command-line options before opt parses them.
+@LLVM_BINARY_DIR@/bin/opt -load=@ONLINE_PASS@ -load-pass-plugin=@ONLINE_PASS@ \
   $@ \
   -passes="minotaur" \
   -minotaur-enable-caching=false \

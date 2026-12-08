@@ -112,9 +112,10 @@ LLVMGen::codeGenImpl(Inst *I, ValueToValueMapTy &VMap) {
 
     CallInst *CI = nullptr;
     if (K == UnaryOp::ctlz || K == UnaryOp::cttz) {
-      CI = Builder.CreateIntrinsic(lty, iid, {op0, Builder.getFalse()});
+      CI = Builder.CreateIntrinsicWithoutFolding(lty, iid,
+                                                {op0, Builder.getFalse()});
     } else {
-      CI = Builder.CreateIntrinsic(lty, iid, {op0});
+      CI = Builder.CreateIntrinsicWithoutFolding(lty, iid, {op0});
     }
     IntrinsicDecls.insert(CI->getCalledFunction());
     return CI;
@@ -192,7 +193,7 @@ LLVMGen::codeGenImpl(Inst *I, ValueToValueMapTy &VMap) {
     default: break;
     }
     if (iid) {
-      CallInst *C = Builder.CreateIntrinsic(lty, iid, {op0, op1});
+      CallInst *C = Builder.CreateIntrinsicWithoutFolding(lty, iid, {op0, op1});
       IntrinsicDecls.insert(C->getCalledFunction());
       return C;
     }

@@ -17,13 +17,17 @@ To run the container, use
 
 ## Build Minotaur from source code
 
-Minotaur requires `cmake`, `ninja-build`, `gcc-10`, `g++-10`,
+Building against current LLVM requires CMake 3.31 or newer. Z3 5.5.0 requires
+a C++20 standard library with `<format>` support; on Linux, use GCC 13 or newer
+(or Clang with a compatible standard library). Ubuntu 24.04 provides GCC 13.
+
+Minotaur requires `cmake`, `ninja-build`, `gcc-13`, `g++-13`,
 `redis`, `redis-server`, `libhiredis-dev`, `libbsd-resource-perl`,
 `libredis-perl`, `libgtest-dev` and `re2c` as dependencies. Minotaur/Alive2
-also require Z3; we recommend building Z3 from source at tag `z3-4.15.4`. On
+also require Z3; we recommend building Z3 from source at tag `z3-5.5.0`. On
 Ubuntu/Debian, use
 
-    sudo apt-get install cmake ninja-build gcc-10 g++-10 redis redis-server libhiredis-dev libbsd-resource-perl libredis-perl re2c libgtest-dev
+    sudo apt-get install cmake ninja-build gcc-13 g++-13 redis redis-server libhiredis-dev libbsd-resource-perl libredis-perl re2c libgtest-dev python3-venv
 
 or on mac, use
 
@@ -31,9 +35,16 @@ or on mac, use
 
 to install dependencies.
 
-Build and install Z3 from source (tag `z3-4.15.4`).
+If the packaged CMake is older than 3.31 (as on Ubuntu 24.04), install the
+version used by CI and put it on your `PATH`:
 
-    git clone --depth 1 --branch z3-4.15.4 https://github.com/Z3Prover/z3.git $HOME/z3
+    python3 -m venv $HOME/minotaur-tools
+    $HOME/minotaur-tools/bin/python -m pip install cmake==3.31.10
+    export PATH="$HOME/minotaur-tools/bin:$PATH"
+
+Build and install Z3 from source (tag `z3-5.5.0`).
+
+    git clone --depth 1 --branch z3-5.5.0 https://github.com/Z3Prover/z3.git $HOME/z3
     cmake -S $HOME/z3 -B $HOME/z3/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/z3/install -DZ3_BUILD_TEST_EXECUTABLES=OFF -DZ3_BUILD_EXECUTABLE=ON
     cmake --build $HOME/z3/build --target install
 
@@ -84,7 +95,7 @@ parallel.
 To run the Minotaur on llvm IR files in online mode, use the following
 command
 
-    $HOME/llvm/build/bin/opt -load-pass-plugin $HOME/minotaur/build/online.so -passes="minotaur" <LLVM bitcode>
+    $HOME/llvm/build/bin/opt -load=$HOME/minotaur/build/online.so -load-pass-plugin=$HOME/minotaur/build/online.so -passes="minotaur" <LLVM bitcode>
 
 For C/C++ programs, we have a drop-in replacement of C/C++ compiler.
 Users can call `minotaur-cc` or `minotaur-c++` in the `build`
@@ -104,7 +115,7 @@ To extract cuts, one can just set the environment variable
 
 For a single LLVM IR source,
 
-    MINOTAUR_NO_INFER=ON $HOME/llvm/build/bin/opt -load-pass-plugin $HOME/minotaur/build/online.so -passes="minotaur" <LLVM bitcode>
+    MINOTAUR_NO_INFER=ON $HOME/llvm/build/bin/opt -load=$HOME/minotaur/build/online.so -load-pass-plugin=$HOME/minotaur/build/online.so -passes="minotaur" <LLVM bitcode>
 
 For a single C/C++ source,
 

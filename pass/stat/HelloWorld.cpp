@@ -16,8 +16,9 @@
 //
 // License: MIT
 //=============================================================================
+#include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
+#include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
@@ -41,7 +42,7 @@ void visitor(Function &F) {
 }
 
 // New PM implementation
-struct HelloWorld : PassInfoMixin<HelloWorld> {
+struct HelloWorld : RequiredPassInfoMixin<HelloWorld> {
   // Main entry point, takes IR unit to run the pass on (&F) and the
   // corresponding pass manager (to be queried if need be)
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
