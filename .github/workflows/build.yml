@@ -153,7 +153,7 @@ jobs:
         working-directory: build
 
     env:
-      LLVM_BUILD_DIR: ${{ github.workspace }}/../minotaur-llvm
+      LLVM_BUILD_DIR: ${{ github.workspace }}/llvm-sdk
       CMAKE_BUILD_TYPE: ${{ matrix.build_type }}
       CMAKE_C_COMPILER: ${{ matrix.c_compiler }}
       CMAKE_CXX_COMPILER: ${{ matrix.cxx_compiler }}

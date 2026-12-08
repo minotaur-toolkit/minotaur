@@ -19,7 +19,7 @@ jobs:
     outputs:
       artifact-name: ${{ steps.package.outputs.artifact-name }}
     env:
-      LLVM_INSTALL_PREFIX: ${{ github.workspace }}/../minotaur-llvm
+      LLVM_INSTALL_PREFIX: ${{ github.workspace }}/llvm-sdk
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
