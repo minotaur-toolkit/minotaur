@@ -3,7 +3,64 @@ name: Build
 on: [push, pull_request]
 
 jobs:
+  llvm:
+    name: Prepare LLVM SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      cache-key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+    env:
+      LLVM_INSTALL_PREFIX: ${{ github.workspace }}/../minotaur-llvm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Restore LLVM SDK
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_INSTALL_PREFIX }}
+          key: llvm-ubuntu-24.04-${{ runner.arch }}-sdk-v1-${{ hashFiles('.github/llvm-revision', '.github/scripts/build-llvm.sh') }}
+
+      - name: Install LLVM build dependencies
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-13 g++-13 ninja-build python3-venv
+          python3 -m venv "${RUNNER_TEMP}/minotaur-cmake"
+          "${RUNNER_TEMP}/minotaur-cmake/bin/python" -m pip install --no-cache-dir cmake==3.31.10
+          echo "${RUNNER_TEMP}/minotaur-cmake/bin" >> "${GITHUB_PATH}"
+
+      - name: Build LLVM SDK on cache miss
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build-llvm.sh
+
+      - name: Validate LLVM SDK
+        run: |
+          cmp .github/llvm-revision "${LLVM_INSTALL_PREFIX}/llvm-revision.txt"
+          test "$("${LLVM_INSTALL_PREFIX}/bin/llvm-config" --has-rtti)" = YES
+          LLVM_CMAKE_DIR="$("${LLVM_INSTALL_PREFIX}/bin/llvm-config" --cmakedir)"
+          grep -E '^set\(LLVM_ENABLE_EH (ON|TRUE|1)\)' "${LLVM_CMAKE_DIR}/LLVMConfig.cmake"
+          for tool in clang clang++ opt llvm-mca llvm-as llvm-dis llvm-link FileCheck; do
+            test -x "${LLVM_INSTALL_PREFIX}/bin/${tool}"
+          done
+          if ldd "${LLVM_INSTALL_PREFIX}/bin/opt" | grep 'libz3' > /dev/null; then
+            echo "LLVM must not preload another Z3 version into the Minotaur plugin" >&2
+            exit 1
+          fi
+          "${LLVM_INSTALL_PREFIX}/bin/llvm-config" --version
+          "${LLVM_INSTALL_PREFIX}/bin/opt" --version
+          "${LLVM_INSTALL_PREFIX}/bin/clang" --version
+
+      - name: Cache LLVM SDK
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LLVM_INSTALL_PREFIX }}
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
   build:
+    needs: llvm
     name: ${{ matrix.os }} ${{ matrix.cxx_compiler }} ${{ matrix.build_type }}
     runs-on: ${{ matrix.os }}
 
@@ -31,17 +88,18 @@ jobs:
             cxx_compiler: clang++-19
             build_type: Release
 
-          - os: macos-15
-            c_compiler: clang
-            cxx_compiler: clang++
-            build_type: Release
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Restore LLVM SDK
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_BUILD_DIR }}
+          key: ${{ needs.llvm.outputs.cache-key }}
+          fail-on-cache-miss: true
+
       - name: Install dependencies (Linux)
-        if: runner.os == 'Linux'
         run: |
           set -euxo pipefail
 
@@ -94,11 +152,6 @@ jobs:
             sudo apt-get install -y --no-install-recommends gcc-14 g++-14
           fi
 
-      - name: Install dependencies (MacOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install re2c ninja redis hiredis
-
       - name: Install CMake
         run: |
           python3 -m venv "${RUNNER_TEMP}/minotaur-cmake"
@@ -135,11 +188,7 @@ jobs:
           echo "Z3_LIBDIR=${Z3_INSTALL}/lib" >> "${GITHUB_ENV}"
 
           # Runtime loader hints (fallback if RPATH isn't sufficient on a runner).
-          if [[ "${RUNNER_OS}" == "macOS" ]]; then
-            echo "DYLD_LIBRARY_PATH=${Z3_INSTALL}/lib:${DYLD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
-          else
-            echo "LD_LIBRARY_PATH=${Z3_INSTALL}/lib:${LD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
-          fi
+          echo "LD_LIBRARY_PATH=${Z3_INSTALL}/lib:${LD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
 
       - name: Compile
         run: bash .github/scripts/build.sh
@@ -149,6 +198,7 @@ jobs:
         working-directory: build
 
     env:
+      LLVM_BUILD_DIR: ${{ github.workspace }}/../minotaur-llvm
       CMAKE_BUILD_TYPE: ${{ matrix.build_type }}
       CMAKE_C_COMPILER: ${{ matrix.c_compiler }}
       CMAKE_CXX_COMPILER: ${{ matrix.cxx_compiler }}

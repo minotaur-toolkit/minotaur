@@ -78,6 +78,29 @@ To run the test suite, use
 
     ninja check
 
+### LLVM in CI
+
+The Ubuntu CI jobs reuse an installed LLVM SDK from the Actions cache. A single
+preparation job builds it when the cache is missing; the GCC 13/14 and Clang 18/19
+jobs then build Alive2 and Minotaur against the same SDK. macOS is not in the CI
+matrix. The separate Docker workflow still builds the patched LLVM in `Dockerfile`.
+
+The tested LLVM and Alive2 commits are pinned in `.github/llvm-revision` and
+`.github/alive2-revision`. Update these together when testing newer upstream code.
+Changing the LLVM revision or `.github/scripts/build-llvm.sh` creates a new cache
+key. The SDK includes RTTI, exceptions, headers, shared libraries and the LLVM
+tools, with LLVM's own Z3 integration disabled. Both RTTI and exception handling
+are checked before the SDK is used, as required by Alive2's translation validation.
+The official LLVM 23.1.7 Linux X64 binary archive has both disabled, so it cannot
+replace this SDK without rebuilding LLVM.
+
+Do not substitute an LLVM package that loads a different Z3. The tested
+apt.llvm.org LLVM 24 package has exception handling disabled and loads Ubuntu's
+Z3 4.8.12 before `online.so`; its symbols then override the Z3 5.5 library linked by
+Minotaur. The CI build script rejects such installations. To use the cached SDK
+locally, set `LLVM_BUILD_DIR` to its installation prefix when running
+`.github/scripts/build.sh`.
+
 ## Use Minotaur
 
 Minotaur can be invoked in two ways, it can be invoked online (during

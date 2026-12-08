@@ -3,29 +3,21 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BUILD_DIR="${ROOT_DIR}/build"
+BUILD_DIR="${MINOTAUR_BUILD_DIR:-${ROOT_DIR}/build}"
 
 : "${CMAKE_BUILD_TYPE:=Release}"
+: "${CMAKE_C_COMPILER:=cc}"
+: "${CMAKE_CXX_COMPILER:=c++}"
 
 Z3_PREFIX="${Z3_PREFIX-}"
 
-LLVM_SOURCE_DIR_DEFAULT="$HOME/llvm"
-LLVM_BUILD_DIR_DEFAULT="$LLVM_SOURCE_DIR_DEFAULT/build"
 ALIVE2_SOURCE_DIR_DEFAULT="$HOME/alive2"
 ALIVE2_BUILD_DIR_DEFAULT="$ALIVE2_SOURCE_DIR_DEFAULT/build"
 
-LLVM_SOURCE_DIR="${LLVM_SOURCE_DIR:-$LLVM_SOURCE_DIR_DEFAULT}"
-LLVM_BUILD_DIR="${LLVM_BUILD_DIR:-$LLVM_BUILD_DIR_DEFAULT}"
+LLVM_BUILD_DIR="${LLVM_BUILD_DIR:-$HOME/llvm/build}"
 ALIVE2_SOURCE_DIR="${ALIVE2_SOURCE_DIR:-$ALIVE2_SOURCE_DIR_DEFAULT}"
 ALIVE2_BUILD_DIR="${ALIVE2_BUILD_DIR:-$ALIVE2_BUILD_DIR_DEFAULT}"
-
-if [ "${LLVM_TARGETS_TO_BUILD-}" = "" ]; then
-  if [ "$(uname -s)" = "Darwin" ]; then
-    LLVM_TARGETS_TO_BUILD="X86;AArch64"
-  else
-    LLVM_TARGETS_TO_BUILD="X86"
-  fi
-fi
+ALIVE2_REVISION="$(cat "${ROOT_DIR}/.github/alive2-revision")"
 
 JOBS=4
 if command -v nproc >/dev/null 2>&1; then
@@ -38,51 +30,42 @@ echo "Using ${JOBS} parallel build jobs"
 echo "CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
 echo "CMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
 echo "CMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
-echo "LLVM_TARGETS_TO_BUILD=${LLVM_TARGETS_TO_BUILD}"
 echo "Z3_PREFIX=${Z3_PREFIX:-<system/default>}"
 
-echo "=== Ensuring LLVM is built at ${LLVM_BUILD_DIR} ==="
-if [ ! -x "${LLVM_BUILD_DIR}/bin/llvm-config" ] && [ ! -x "${LLVM_BUILD_DIR}/bin/clang" ]; then
-  mkdir -p "$(dirname "${LLVM_SOURCE_DIR}")"
-  if [ ! -d "${LLVM_SOURCE_DIR}" ]; then
-    git clone --depth=1 https://github.com/llvm/llvm-project.git \
-      "${LLVM_SOURCE_DIR}"
+echo "=== Using prebuilt LLVM at ${LLVM_BUILD_DIR} ==="
+for tool in llvm-config clang clang++ opt llvm-mca llvm-as llvm-dis llvm-link FileCheck; do
+  if [ ! -x "${LLVM_BUILD_DIR}/bin/${tool}" ]; then
+    echo "Missing LLVM tool: ${LLVM_BUILD_DIR}/bin/${tool}" >&2
+    exit 1
   fi
-
-  LLVM_CMAKE_ARGS=(
-    -G Ninja
-    -DLLVM_ENABLE_RTTI=ON
-    -DLLVM_ENABLE_EH=ON
-    -DBUILD_SHARED_LIBS=ON
-    -DCMAKE_BUILD_TYPE=Release
-    -DLLVM_ENABLE_ASSERTIONS=ON
-    -DLLVM_ENABLE_PROJECTS="llvm;clang"
-    -DLLVM_INCLUDE_TESTS=OFF
-    -DLLVM_BUILD_TESTS=OFF
-    -DLLVM_INCLUDE_EXAMPLES=OFF
-    -DLLVM_INCLUDE_DOCS=OFF
-    -DLLVM_ENABLE_TERMINFO=OFF
-    -DLLVM_ENABLE_LIBEDIT=OFF
-    -DLLVM_ENABLE_LIBXML2=OFF
-    -DLLVM_ENABLE_ZLIB=OFF
-    -DLLVM_ENABLE_ZSTD=OFF
-    -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGETS_TO_BUILD}"
-    -DCMAKE_C_COMPILER="${CMAKE_C_COMPILER}"
-    -DCMAKE_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
-  )
-
-  mkdir -p "${LLVM_BUILD_DIR}"
-  cd "${LLVM_BUILD_DIR}"
-  cmake "${LLVM_CMAKE_ARGS[@]}" "${LLVM_SOURCE_DIR}/llvm"
-  ninja -j"${JOBS}"
-else
-  echo "Reusing existing LLVM build at ${LLVM_BUILD_DIR}"
+done
+if [ "$("${LLVM_BUILD_DIR}/bin/llvm-config" --has-rtti)" != YES ]; then
+  echo "Alive2 requires an LLVM SDK with RTTI enabled" >&2
+  exit 1
 fi
+LLVM_CMAKE_DIR="$("${LLVM_BUILD_DIR}/bin/llvm-config" --cmakedir)"
+# llvm-config has no --has-eh option; check the SDK's exported build setting.
+if ! grep -Eq '^set\(LLVM_ENABLE_EH (ON|TRUE|1)\)' "${LLVM_CMAKE_DIR}/LLVMConfig.cmake"; then
+  echo "Alive2 requires an LLVM SDK with exception handling enabled" >&2
+  exit 1
+fi
+if ldd "${LLVM_BUILD_DIR}/bin/opt" | grep 'libz3' > /dev/null; then
+  echo "LLVM already loads Z3, which can override the version linked by online.so; use the CI LLVM SDK" >&2
+  exit 1
+fi
+"${LLVM_BUILD_DIR}/bin/llvm-config" --version
 
 echo "=== Ensuring Alive2 is built at ${ALIVE2_BUILD_DIR} ==="
-if [ ! -d "${ALIVE2_SOURCE_DIR}" ]; then
-  git clone --depth=1 https://github.com/alivetoolkit/alive2.git \
-    "${ALIVE2_SOURCE_DIR}"
+if [[ ! "${ALIVE2_REVISION}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Expected a full commit SHA in .github/alive2-revision" >&2
+  exit 1
+fi
+if [ ! -d "${ALIVE2_SOURCE_DIR}/.git" ]; then
+  git init "${ALIVE2_SOURCE_DIR}"
+fi
+if [ "$(git -C "${ALIVE2_SOURCE_DIR}" rev-parse HEAD 2>/dev/null || true)" != "${ALIVE2_REVISION}" ]; then
+  git -C "${ALIVE2_SOURCE_DIR}" fetch --depth=1 https://github.com/alivetoolkit/alive2.git "${ALIVE2_REVISION}"
+  git -C "${ALIVE2_SOURCE_DIR}" checkout --detach FETCH_HEAD
 fi
 
 mkdir -p "${ALIVE2_BUILD_DIR}"
@@ -90,7 +73,7 @@ cd "${ALIVE2_BUILD_DIR}"
 
 ALIVE2_CMAKE_ARGS=(
   -G Ninja
-  -DLLVM_DIR="${LLVM_BUILD_DIR}/lib/cmake/llvm"
+  -DLLVM_DIR="${LLVM_CMAKE_DIR}"
   -DCMAKE_BUILD_TYPE=RelWithDebInfo
   -DBUILD_TV=1
   -DCMAKE_C_COMPILER="${CMAKE_C_COMPILER}"
