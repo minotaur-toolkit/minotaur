@@ -46,7 +46,7 @@ WORKDIR $HOME
 
 # Build LLVM with RTTI and EH enabled (required by Alive2).
 COPY llvm-main-minotaur.patch /tmp/llvm-main-minotaur.patch
-COPY .github/llvm-revision /tmp/llvm-revision
+COPY .github/llvm-revision .github/alive2-revision /tmp/
 RUN git init $HOME/llvm && \
     git -C $HOME/llvm fetch --depth=1 https://github.com/llvm/llvm-project.git "$(cat /tmp/llvm-revision)" && \
     git -C $HOME/llvm checkout --detach FETCH_HEAD && \
@@ -62,8 +62,7 @@ RUN cmake -G Ninja -B $HOME/llvm/build \
       $HOME/llvm/llvm && \
     ninja -C $HOME/llvm/build
 
-# Build the same Alive2 revision as the SDK-based CI jobs.
-COPY .github/alive2-revision /tmp/alive2-revision
+# Build Alive2 from this workflow run's selected revision.
 RUN git init $HOME/alive2 && \
     git -C $HOME/alive2 fetch --depth=1 https://github.com/alivetoolkit/alive2.git "$(cat /tmp/alive2-revision)" && \
     git -C $HOME/alive2 checkout --detach FETCH_HEAD && \

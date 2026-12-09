@@ -3,10 +3,16 @@ name: Build
 on: [push, pull_request]
 
 jobs:
+  dependencies:
+    uses: ./.github/workflows/dependency-revisions.yml
+
   linux:
+    needs: dependencies
     uses: ./.github/workflows/build-platform.yml
     with:
       runner: ubuntu-24.04
+      llvm-revision: ${{ needs.dependencies.outputs.llvm-revision }}
+      alive2-revision: ${{ needs.dependencies.outputs.alive2-revision }}
       # Z3 5.5 needs C++20 <format>; use GCC 13+ / libstdc++ 13+.
       compiler-matrix: >-
         {"include": [
@@ -17,9 +23,12 @@ jobs:
         ]}
 
   macos:
+    needs: dependencies
     uses: ./.github/workflows/build-platform.yml
     with:
       runner: macos-15-intel
+      llvm-revision: ${{ needs.dependencies.outputs.llvm-revision }}
+      alive2-revision: ${{ needs.dependencies.outputs.alive2-revision }}
       compiler-matrix: >-
         {"include": [
           {"c_compiler": "clang", "cxx_compiler": "clang++", "build_type": "Release"}

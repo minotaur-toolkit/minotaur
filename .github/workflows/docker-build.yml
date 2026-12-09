@@ -3,7 +3,11 @@ name: Docker build
 on: [push, pull_request]
 
 jobs:
+  dependencies:
+    uses: ./.github/workflows/dependency-revisions.yml
+
   build:
+    needs: dependencies
     name: Build Docker image (no push)
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -13,6 +17,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Select dependency revisions
+        env:
+          LLVM_REVISION: ${{ needs.dependencies.outputs.llvm-revision }}
+          ALIVE2_REVISION: ${{ needs.dependencies.outputs.alive2-revision }}
+        run: bash .github/scripts/resolve-dependencies.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

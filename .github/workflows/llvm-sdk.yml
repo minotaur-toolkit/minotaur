@@ -7,6 +7,14 @@ on:
         type: string
         default: ubuntu-24.04
         description: Runner for the platform-specific LLVM SDK
+      llvm-revision:
+        type: string
+        default: ''
+        description: Exact LLVM commit; supply both revisions or resolve upstream
+      alive2-revision:
+        type: string
+        default: ''
+        description: Exact Alive2 commit; supply both revisions or resolve upstream
     outputs:
       artifact-name:
         description: Validated LLVM SDK archive, checksum and provenance
@@ -17,6 +25,14 @@ on:
         type: choice
         default: ubuntu-24.04
         options: [ubuntu-24.04, macos-15-intel]
+      llvm-revision:
+        type: string
+        default: ''
+        description: Optional LLVM commit for reproducing a run; supply both revisions
+      alive2-revision:
+        type: string
+        default: ''
+        description: Optional Alive2 commit for reproducing a run; supply both revisions
 
 permissions:
   contents: read
@@ -35,12 +51,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Select dependency revisions
+        env:
+          LLVM_REVISION: ${{ inputs.llvm-revision }}
+          ALIVE2_REVISION: ${{ inputs.alive2-revision }}
+        run: bash .github/scripts/resolve-dependencies.sh
+
       - name: Restore LLVM SDK
         id: llvm-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.LLVM_INSTALL_PREFIX }}
-          key: llvm-${{ inputs.runner }}-${{ runner.arch }}-sdk-v1-${{ runner.os == 'macOS' && hashFiles('.github/llvm-revision', '.github/scripts/build-llvm.sh', '.github/scripts/build-llvm-macos.sh') || hashFiles('.github/llvm-revision', '.github/scripts/build-llvm.sh') }}
+          key: llvm-${{ inputs.runner }}-${{ runner.arch }}-sdk-v1-${{ runner.os == 'macOS' && hashFiles('.github/llvm-revision', '.github/alive2-revision', '.github/scripts/build-llvm.sh', '.github/scripts/build-llvm-macos.sh') || hashFiles('.github/llvm-revision', '.github/alive2-revision', '.github/scripts/build-llvm.sh') }}
 
       - name: Install LLVM build dependencies (Linux)
         if: steps.llvm-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
@@ -84,6 +106,7 @@ jobs:
           SDK_ARTIFACT_DIR="${RUNNER_TEMP}/llvm-sdk-artifact"
           mkdir -p "${SDK_ARTIFACT_DIR}"
           LLVM_REVISION="$(cat "${LLVM_INSTALL_PREFIX}/llvm-revision.txt")"
+          ALIVE2_REVISION="$(cat .github/alive2-revision)"
           for project in llvm clang; do
             curl --fail --silent --show-error --location --retry 3 \
               "https://raw.githubusercontent.com/llvm/llvm-project/${LLVM_REVISION}/${project}/LICENSE.TXT" \
@@ -94,8 +117,8 @@ jobs:
             -C "${SDK_ARTIFACT_DIR}" LICENSE-llvm.TXT LICENSE-clang.TXT
           cd "${SDK_ARTIFACT_DIR}"
           shasum -a 256 llvm-sdk.tar.gz > llvm-sdk.tar.gz.sha256
-          printf 'llvm_revision=%s\ncache_key=%s\nproducer_commit=%s\n' \
-            "${LLVM_REVISION}" \
+          printf 'llvm_revision=%s\nalive2_revision=%s\ncache_key=%s\nproducer_commit=%s\n' \
+            "${LLVM_REVISION}" "${ALIVE2_REVISION}" \
             "${SDK_CACHE_KEY}" "${GITHUB_SHA}" > llvm-sdk-manifest.txt
           echo "artifact-name=${SDK_ARTIFACT_NAME}" >> "${GITHUB_OUTPUT}"
 

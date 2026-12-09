@@ -10,12 +10,20 @@ on:
         type: string
         required: true
         description: JSON compiler matrix for this platform
+      llvm-revision:
+        type: string
+        required: true
+      alive2-revision:
+        type: string
+        required: true
 
 jobs:
   llvm:
     uses: ./.github/workflows/llvm-sdk.yml
     with:
       runner: ${{ inputs.runner }}
+      llvm-revision: ${{ inputs.llvm-revision }}
+      alive2-revision: ${{ inputs.alive2-revision }}
 
   build:
     needs: llvm
@@ -28,6 +36,12 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Select dependency revisions
+        env:
+          LLVM_REVISION: ${{ inputs.llvm-revision }}
+          ALIVE2_REVISION: ${{ inputs.alive2-revision }}
+        run: bash .github/scripts/resolve-dependencies.sh
 
       - name: Download LLVM SDK
         uses: actions/download-artifact@v4

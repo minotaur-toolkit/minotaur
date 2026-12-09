@@ -1,0 +1,26 @@
+name: Dependency revisions
+
+on:
+  workflow_call:
+    outputs:
+      llvm-revision:
+        description: LLVM main commit selected for this run
+        value: ${{ jobs.resolve.outputs.llvm-revision }}
+      alive2-revision:
+        description: Alive2 master commit selected for this run
+        value: ${{ jobs.resolve.outputs.alive2-revision }}
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      llvm-revision: ${{ steps.revisions.outputs.llvm-revision }}
+      alive2-revision: ${{ steps.revisions.outputs.alive2-revision }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve upstream dependency revisions
+        id: revisions
+        run: bash .github/scripts/resolve-dependencies.sh
