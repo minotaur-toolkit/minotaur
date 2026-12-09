@@ -88,6 +88,10 @@ for 30 days. Ubuntu 24.04 GCC 13/14 and Clang 18/19 jobs share
 `llvm-sdk-ubuntu-24.04-X64`; the macOS 15 Intel Clang job uses
 `llvm-sdk-macos-15-intel-X64`. Each platform has a separate cache and builds LLVM
 only on a cache miss, with RTTI and exceptions enabled on both platforms.
+Each platform uses `.github/workflows/build-platform.yml` to prepare its SDK
+and then build its compiler matrix independently. Linux can start its builds
+while the first macOS SDK is still compiling. The macOS SDK job allows up to six
+hours for a cold build; later runs restore its cache.
 Consumers verify the archive before building Z3 5.5, Alive2 and Minotaur.
 The separate Docker workflow builds the patched LLVM in `Dockerfile`, uses the
 same dependency revisions, and builds the exact Minotaur commit under test.
@@ -103,9 +107,10 @@ jobs:
 ```
 
 Dependent jobs can download its `needs.llvm.outputs.artifact-name` using
-`actions/download-artifact@v4`; see `build.yml` for the checksum and extraction
-steps. When calling it with a runner matrix, download by platform-specific name
-as `build.yml` does; a matrix job's output names only one artifact.
+`actions/download-artifact@v4`; see `build-platform.yml` for checksum and
+extraction steps. Avoid a shared matrix job for platform SDKs:
+its output names only one artifact and all dependent builds wait for every
+platform.
 The cache is an optimization: an eviction causes a rebuild, while the
 artifact lets every job in a run consume the exact package that was validated.
 

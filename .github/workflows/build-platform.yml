@@ -1,0 +1,159 @@
+name: Build platform
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      compiler-matrix:
+        type: string
+        required: true
+        description: JSON compiler matrix for this platform
+
+jobs:
+  llvm:
+    uses: ./.github/workflows/llvm-sdk.yml
+    with:
+      runner: ${{ inputs.runner }}
+
+  build:
+    needs: llvm
+    name: ${{ inputs.runner }} ${{ matrix.cxx_compiler }} ${{ matrix.build_type }}
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.compiler-matrix) }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download LLVM SDK
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.llvm.outputs.artifact-name }}
+          path: ${{ runner.temp }}/llvm-sdk-download
+
+      - name: Install LLVM SDK
+        run: |
+          cd "${RUNNER_TEMP}/llvm-sdk-download"
+          shasum -a 256 --check llvm-sdk.tar.gz.sha256
+          mkdir -p "${LLVM_BUILD_DIR}"
+          tar -xzf llvm-sdk.tar.gz -C "${LLVM_BUILD_DIR}"
+          cd "${GITHUB_WORKSPACE}"
+          bash .github/scripts/validate-llvm.sh "${LLVM_BUILD_DIR}" .github/llvm-revision
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euxo pipefail
+
+          # Pick the Ubuntu codename for apt.llvm.org.
+          LLVM_SUITE=""
+          if [[ "${{ inputs.runner }}" == "ubuntu-24.04" ]]; then
+            LLVM_SUITE="noble"
+          else
+            echo "Unsupported Linux runner: ${{ inputs.runner }}"
+            exit 1
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            gpg \
+            software-properties-common \
+            wget
+
+          # Core deps
+          sudo apt-get install -y --no-install-recommends \
+            re2c ninja-build libhiredis-dev redis-server python3-venv g++-13
+
+          # LLVM apt repo (for clang-18/19)
+          if [[ "${{ matrix.cxx_compiler }}" == "clang++-18" || "${{ matrix.cxx_compiler }}" == "clang++-19" ]]; then
+            sudo mkdir -p /etc/apt/keyrings
+            wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/llvm.gpg
+
+            if [[ "${{ matrix.cxx_compiler }}" == "clang++-18" ]]; then
+              echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/${LLVM_SUITE}/ llvm-toolchain-${LLVM_SUITE}-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+            fi
+            if [[ "${{ matrix.cxx_compiler }}" == "clang++-19" ]]; then
+              echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/${LLVM_SUITE}/ llvm-toolchain-${LLVM_SUITE}-19 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+            fi
+
+            sudo apt-get update
+          fi
+
+          # Toolchains
+          if [[ "${{ matrix.cxx_compiler }}" == "clang++-18" ]]; then
+            sudo apt-get install -y --no-install-recommends clang-18
+          fi
+          if [[ "${{ matrix.cxx_compiler }}" == "clang++-19" ]]; then
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          if [[ "${{ matrix.cxx_compiler }}" == "g++-13" ]]; then
+            sudo apt-get install -y --no-install-recommends gcc-13 g++-13
+          fi
+          if [[ "${{ matrix.cxx_compiler }}" == "g++-14" ]]; then
+            sudo apt-get install -y --no-install-recommends gcc-14 g++-14
+          fi
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install re2c ninja redis hiredis
+
+      - name: Install CMake
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/minotaur-cmake"
+          "${RUNNER_TEMP}/minotaur-cmake/bin/python" -m pip install --no-cache-dir cmake==3.31.10
+          echo "${RUNNER_TEMP}/minotaur-cmake/bin" >> "${GITHUB_PATH}"
+
+      - name: Build Z3 (from source)
+        run: |
+          set -euxo pipefail
+
+          Z3_TAG="z3-5.5.0"
+          Z3_SRC="${GITHUB_WORKSPACE}/z3-src"
+          Z3_BUILD="${GITHUB_WORKSPACE}/z3-build"
+          Z3_INSTALL="${GITHUB_WORKSPACE}/z3-install"
+
+          rm -rf "${Z3_SRC}" "${Z3_BUILD}" "${Z3_INSTALL}"
+          git clone --depth 1 --branch "${Z3_TAG}" https://github.com/Z3Prover/z3.git "${Z3_SRC}"
+
+          Z3_CMAKE_ARGS=(
+            -G Ninja
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_INSTALL_PREFIX="${Z3_INSTALL}"
+            -DZ3_BUILD_TEST_EXECUTABLES=OFF
+            -DZ3_BUILD_EXECUTABLE=OFF
+            -DCMAKE_C_COMPILER="${CMAKE_C_COMPILER}"
+            -DCMAKE_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+          )
+
+          cmake -S "${Z3_SRC}" -B "${Z3_BUILD}" "${Z3_CMAKE_ARGS[@]}"
+
+          cmake --build "${Z3_BUILD}" --target install
+
+          echo "Z3_PREFIX=${Z3_INSTALL}" >> "${GITHUB_ENV}"
+          echo "Z3_LIBDIR=${Z3_INSTALL}/lib" >> "${GITHUB_ENV}"
+
+          # Runtime loader hints (fallback if RPATH isn't sufficient on a runner).
+          if [[ "${RUNNER_OS}" == macOS ]]; then
+            echo "DYLD_LIBRARY_PATH=${Z3_INSTALL}/lib:${DYLD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
+          else
+            echo "LD_LIBRARY_PATH=${Z3_INSTALL}/lib:${LD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Compile
+        run: bash .github/scripts/build.sh
+
+      - name: Run Tests
+        run: ninja check
+        working-directory: build
+
+    env:
+      LLVM_BUILD_DIR: ${{ github.workspace }}/llvm-sdk
+      CMAKE_BUILD_TYPE: ${{ matrix.build_type }}
+      CMAKE_C_COMPILER: ${{ matrix.c_compiler }}
+      CMAKE_CXX_COMPILER: ${{ matrix.cxx_compiler }}
+#      CMAKE_CXX_FLAGS: "-fsanitize=address,undefined"

@@ -25,7 +25,8 @@ jobs:
   llvm:
     name: Prepare LLVM SDK (${{ inputs.runner }})
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 180
+    # A cold LLVM build on the Intel macOS runner exceeds three hours.
+    timeout-minutes: ${{ inputs.runner == 'macos-15-intel' && 360 || 180 }}
     outputs:
       artifact-name: ${{ steps.package.outputs.artifact-name }}
     env:
