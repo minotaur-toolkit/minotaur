@@ -223,6 +223,9 @@ endif()
 
 add_custom_target("check"
                   COMMAND "python3"
+                          "${PROJECT_SOURCE_DIR}/tests/cost/check.py"
+                          "${PROJECT_BINARY_DIR}/get-cost"
+                  COMMAND "python3"
                           "${PROJECT_SOURCE_DIR}/tests/const/check-synthesis.py"
                           "$<TARGET_FILE:minotaur-cs>"
                   COMMAND "python3"

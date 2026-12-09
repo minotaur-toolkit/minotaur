@@ -957,6 +957,38 @@ static bool approx(const Candidate &f1, const Candidate &f2) {
   return get_approx_cost(get<0>(f1)) < get_approx_cost(get<0>(f2));
 }
 
+static llvm::Intrinsic::ID narrowingMinMax(llvm::Instruction *I) {
+  auto *Trunc = llvm::dyn_cast<llvm::FPTruncInst>(I);
+  auto *Call = Trunc ? llvm::dyn_cast<llvm::CallInst>(Trunc->getOperand(0))
+                     : nullptr;
+  if (Call) {
+    switch (Call->getIntrinsicID()) {
+    case llvm::Intrinsic::minimum:
+    case llvm::Intrinsic::maximum:
+    case llvm::Intrinsic::minnum:
+    case llvm::Intrinsic::maxnum:
+      return Call->getIntrinsicID();
+    default:
+      break;
+    }
+  }
+  return llvm::Intrinsic::not_intrinsic;
+}
+
+static bool isNarrowedMinMax(const Candidate &C, llvm::Intrinsic::ID ID,
+                            llvm::Type *Ty) {
+  if (ID == llvm::Intrinsic::not_intrinsic || get<4>(C))
+    return false;
+  for (auto &BB : *get<0>(C)) {
+    auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(BB.getTerminator());
+    auto *Call = Ret ? llvm::dyn_cast_or_null<llvm::CallInst>(Ret->getReturnValue())
+                    : nullptr;
+    if (Call && Call->getIntrinsicID() == ID && Call->getType() == Ty)
+      return true;
+  }
+  return false;
+}
+
 vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   unsigned CANDIDATES = 0, PRUNED = 0, GOOD = 0;
   vector<Rewrite> ret;
@@ -1336,7 +1368,16 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
       Fns.push_back(make_tuple(Tgt, Src, G, ArgConst, !Sketch.second.empty()));
     }
   }
-  std::stable_sort(Fns.begin(), Fns.end(), approx);
+  // Try direct min/max precision reductions before cheap integer bitcasts can
+  // exhaust the slice budget. This changes search order only: Alive2 still
+  // verifies every candidate, including its NaN and signed-zero behavior.
+  auto NarrowingID = narrowingMinMax(I);
+  std::stable_sort(Fns.begin(), Fns.end(), [&](const Candidate &A,
+                                             const Candidate &B) {
+    bool NarrowA = isNarrowedMinMax(A, NarrowingID, I->getType());
+    bool NarrowB = isNarrowedMinMax(B, NarrowingID, I->getType());
+    return NarrowA != NarrowB ? NarrowA : approx(A, B);
+  });
   // llvm functions -> alive2 functions
   auto iter = Fns.begin();
 

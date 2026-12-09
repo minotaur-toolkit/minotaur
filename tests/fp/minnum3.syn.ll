@@ -1,4 +1,4 @@
-; CHECK: call half @llvm.minnum.f16
+; CHECK-FINAL: call half @llvm.minnum.f16
 define half @reduce_precision(half %x, half %y) {
   %x.ext = fpext half %x to float
   %y.ext = fpext half %y to float
