@@ -4,7 +4,13 @@ on: [push, pull_request]
 
 jobs:
   llvm:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel]
     uses: ./.github/workflows/llvm-sdk.yml
+    with:
+      runner: ${{ matrix.os }}
 
   build:
     needs: llvm
@@ -12,6 +18,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           # Z3 5.5 needs C++20 <format>; use GCC 13+ / libstdc++ 13+.
@@ -35,6 +42,11 @@ jobs:
             cxx_compiler: clang++-19
             build_type: Release
 
+          - os: macos-15-intel
+            c_compiler: clang
+            cxx_compiler: clang++
+            build_type: Release
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -42,19 +54,21 @@ jobs:
       - name: Download LLVM SDK
         uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.llvm.outputs.artifact-name }}
+          pattern: llvm-sdk-${{ matrix.os }}-*
+          merge-multiple: true
           path: ${{ runner.temp }}/llvm-sdk-download
 
       - name: Install LLVM SDK
         run: |
           cd "${RUNNER_TEMP}/llvm-sdk-download"
-          sha256sum --check llvm-sdk.tar.gz.sha256
+          shasum -a 256 --check llvm-sdk.tar.gz.sha256
           mkdir -p "${LLVM_BUILD_DIR}"
           tar -xzf llvm-sdk.tar.gz -C "${LLVM_BUILD_DIR}"
           cd "${GITHUB_WORKSPACE}"
           bash .github/scripts/validate-llvm.sh "${LLVM_BUILD_DIR}" .github/llvm-revision
 
       - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -euxo pipefail
 
@@ -107,6 +121,10 @@ jobs:
             sudo apt-get install -y --no-install-recommends gcc-14 g++-14
           fi
 
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install re2c ninja redis hiredis
+
       - name: Install CMake
         run: |
           python3 -m venv "${RUNNER_TEMP}/minotaur-cmake"
@@ -143,7 +161,11 @@ jobs:
           echo "Z3_LIBDIR=${Z3_INSTALL}/lib" >> "${GITHUB_ENV}"
 
           # Runtime loader hints (fallback if RPATH isn't sufficient on a runner).
-          echo "LD_LIBRARY_PATH=${Z3_INSTALL}/lib:${LD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
+          if [[ "${RUNNER_OS}" == macOS ]]; then
+            echo "DYLD_LIBRARY_PATH=${Z3_INSTALL}/lib:${DYLD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
+          else
+            echo "LD_LIBRARY_PATH=${Z3_INSTALL}/lib:${LD_LIBRARY_PATH-}" >> "${GITHUB_ENV}"
+          fi
 
       - name: Compile
         run: bash .github/scripts/build.sh

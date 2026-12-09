@@ -208,13 +208,8 @@ AliveEngine::find_model(Transform &t,
     return errs;
   }
 
-  // ∃ reserved constants . ∀ (inputs) . refines
-  //
-  // NOTE: we intentionally do NOT add Alive2's NaN payload/quieting "choice*"
-  // / "#NaN*" / "#preferred_qnan" vars to the universal quantifier set (qvars).
-  // Doing so makes constant synthesis spuriously UNSAT in FP tests like fadd2.
-
-
+  // Search for constants. Queries relaxed for signaling-NaN min/max choices
+  // also require full refinement verification of the instantiated target.
   auto dom_a = sv.domain;
   auto dom_b = tv.domain;
 
@@ -258,11 +253,16 @@ AliveEngine::find_model(Transform &t,
     add_qvars(src_state.getQuantVars());
     // Some Alive2 "nondet" vars are true semantic nondeterminism/unknowns
     // (e.g. NaN payload choice), while others intentionally model underspecified
-    // behavior (e.g. tie-breaking in min/max intrinsics via maxminnondet!*).
-    // Quantifying the latter universally tends to overconstrain constant
-    // synthesis and can block legitimate rewrites (e.g. fp/minnum2.syn.ll).
+    // behavior (min/max tie-breaking and signaling-NaN choices). Requiring a
+    // single target result to equal every source choice overconstrains the
+    // search. Leave these choices existential here. The new signaling-NaN
+    // relaxation requires a full verification of the concrete candidate.
     for (const auto &v : src_state.getNondetVars()) {
       auto name = v.fn_name();
+      if (name.rfind("snanminmax", 0) == 0) {
+        needsMinMaxVerification = true;
+        continue;
+      }
       if (name.rfind("maxminnondet", 0) == 0)
         continue;
       if (is_reservedc(v))
@@ -407,7 +407,7 @@ static const llvm::fltSemantics &getFloatSemantics(unsigned BitWidth) {
 
 // call constant synthesizer and fill in constMap if synthesis suceeeds
 bool
-AliveEngine::constantSynthesis(llvm::Function &src, llvm::Function &tgt,
+AliveEngine::findConstants(llvm::Function &src, llvm::Function &tgt,
    unordered_map<llvm::Argument*, llvm::Constant*>& ConstMap) {
 
   std::optional<smt::smt_initializer> smt_init;
@@ -559,6 +559,23 @@ AliveEngine::constantSynthesis(llvm::Function &src, llvm::Function &tgt,
   }
 
   return true;
+}
+
+bool
+AliveEngine::constantSynthesis(llvm::Function &src, llvm::Function &tgt,
+    unordered_map<llvm::Argument*, llvm::Constant*>& ConstMap) {
+  // Finish the search and destroy its SMT expressions before the verifier
+  // resets the SMT context. Keep this additional verification scoped to the
+  // signaling-NaN queries relaxed above; other queries retain their existing
+  // synthesis behavior.
+  needsMinMaxVerification = false;
+  if (!findConstants(src, tgt, ConstMap))
+    return false;
+  if (!needsMinMaxVerification)
+    return true;
+  for (auto &[arg, constant] : ConstMap)
+    arg->replaceAllUsesWith(constant);
+  return compareFunctions(src, tgt);
 }
 
 }

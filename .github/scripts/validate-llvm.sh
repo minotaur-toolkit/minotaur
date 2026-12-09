@@ -23,7 +23,20 @@ if ! grep -Eq '^set\(LLVM_ENABLE_EH (ON|TRUE|1)\)' "${LLVM_CMAKE_DIR}/LLVMConfig
   echo "Alive2 requires an LLVM SDK with exception handling enabled" >&2
   exit 1
 fi
-if ldd "${LLVM_SDK_DIR}/bin/opt" | grep 'libz3' > /dev/null; then
+case "$(uname -s)" in
+  Darwin)
+    # Inspect the SDK libraries too, so indirect dependencies are covered.
+    LLVM_DEPENDENCIES="$(otool -L "${LLVM_SDK_DIR}/bin/opt" "${LLVM_SDK_DIR}/lib/"*.dylib)"
+    ;;
+  Linux)
+    LLVM_DEPENDENCIES="$(ldd "${LLVM_SDK_DIR}/bin/opt")"
+    ;;
+  *)
+    echo "Unsupported SDK platform: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+if grep 'libz3' <<< "${LLVM_DEPENDENCIES}" > /dev/null; then
   echo "LLVM already loads Z3, which can override the version linked by online.so; use the CI LLVM SDK" >&2
   exit 1
 fi

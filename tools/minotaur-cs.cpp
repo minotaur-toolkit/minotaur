@@ -116,8 +116,9 @@ int main(int argc, char **argv) {
   minotaur::config::debug_tv = true;
   unordered_map<Argument*, Constant*> constMap;
   minotaur::AliveEngine AE(TLI);
+  bool success = false;
   try {
-    AE.constantSynthesis(*SRC, *TGT, constMap);
+    success = AE.constantSynthesis(*SRC, *TGT, constMap);
   } catch (const AliveException &e) {
     std::cerr << e.msg << endl;
   }
@@ -125,5 +126,5 @@ int main(int argc, char **argv) {
   if (opt_smt_stats)
     smt::solver_print_stats(cerr);
 
-  return 0;
+  return success ? 0 : 1;
 }

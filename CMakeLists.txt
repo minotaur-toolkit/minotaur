@@ -161,7 +161,7 @@ if(APPLE)
     )
 endif(APPLE)
 
-set(ONLINE_PASS ${CMAKE_BINARY_DIR}/online${CMAKE_SHARED_LIBRARY_SUFFIX})
+set(ONLINE_PASS ${CMAKE_BINARY_DIR}/online${LLVM_PLUGIN_EXT})
 
 configure_file(
   "${PROJECT_SOURCE_DIR}/include/cost-command.h.in"
@@ -223,11 +223,14 @@ endif()
 
 add_custom_target("check"
                   COMMAND "python3"
+                          "${PROJECT_SOURCE_DIR}/tests/const/check-synthesis.py"
+                          "$<TARGET_FILE:minotaur-cs>"
+                  COMMAND "python3"
                           "${PROJECT_SOURCE_DIR}/tests/lit/lit.py"
                           "-v"
                           "--no-progress-bar"
                           "${PROJECT_SOURCE_DIR}/tests"
                           "-j${TEST_NTHREADS}"
-                  DEPENDS "online"
+                  DEPENDS "online" "minotaur-cs"
                   USES_TERMINAL
 )

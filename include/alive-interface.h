@@ -19,6 +19,7 @@ class AliveEngine {
 private:
   llvm::TargetLibraryInfoWrapperPass &TLI;
   std::ostream *debug;
+  bool needsMinMaxVerification = false;
 
   // For constant synthesis we may need to return 'poison' as a synthesized
   // constant. Alive2 models poison via the non_poison predicate of StateValue.
@@ -27,6 +28,8 @@ private:
 
   util::Errors find_model(tools::Transform &t,
     std::unordered_map<const IR::Value*, ModelVal>&);
+  bool findConstants(llvm::Function&, llvm::Function&,
+    std::unordered_map<llvm::Argument*, llvm::Constant*>&);
 
 public:
   AliveEngine(llvm::TargetLibraryInfoWrapperPass &TLI);

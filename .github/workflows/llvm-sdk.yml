@@ -2,20 +2,30 @@ name: LLVM SDK
 
 on:
   workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: ubuntu-24.04
+        description: Runner for the platform-specific LLVM SDK
     outputs:
       artifact-name:
         description: Validated LLVM SDK archive, checksum and provenance
         value: ${{ jobs.llvm.outputs.artifact-name }}
   workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        default: ubuntu-24.04
+        options: [ubuntu-24.04, macos-15-intel]
 
 permissions:
   contents: read
 
 jobs:
   llvm:
-    name: Prepare LLVM SDK
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    name: Prepare LLVM SDK (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
     outputs:
       artifact-name: ${{ steps.package.outputs.artifact-name }}
     env:
@@ -29,20 +39,30 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.LLVM_INSTALL_PREFIX }}
-          key: llvm-ubuntu-24.04-${{ runner.arch }}-sdk-v1-${{ hashFiles('.github/llvm-revision', '.github/scripts/build-llvm.sh') }}
+          key: llvm-${{ inputs.runner }}-${{ runner.arch }}-sdk-v1-${{ runner.os == 'macOS' && hashFiles('.github/llvm-revision', '.github/scripts/build-llvm.sh', '.github/scripts/build-llvm-macos.sh') || hashFiles('.github/llvm-revision', '.github/scripts/build-llvm.sh') }}
 
-      - name: Install LLVM build dependencies
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
+      - name: Install LLVM build dependencies (Linux)
+        if: steps.llvm-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-13 g++-13 ninja-build python3-venv
+
+      - name: Install LLVM build dependencies (macOS)
+        if: steps.llvm-cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Install CMake
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
           python3 -m venv "${RUNNER_TEMP}/minotaur-cmake"
           "${RUNNER_TEMP}/minotaur-cmake/bin/python" -m pip install --no-cache-dir cmake==3.31.10
           echo "${RUNNER_TEMP}/minotaur-cmake/bin" >> "${GITHUB_PATH}"
 
       - name: Build LLVM SDK on cache miss
         if: steps.llvm-cache.outputs.cache-hit != 'true'
-        run: bash .github/scripts/build-llvm.sh
+        env:
+          LLVM_BUILD_SCRIPT: ${{ runner.os == 'macOS' && '.github/scripts/build-llvm-macos.sh' || '.github/scripts/build-llvm.sh' }}
+        run: bash "${LLVM_BUILD_SCRIPT}"
 
       - name: Validate LLVM SDK
         run: bash .github/scripts/validate-llvm.sh "${LLVM_INSTALL_PREFIX}" .github/llvm-revision
@@ -57,7 +77,7 @@ jobs:
       - name: Package LLVM SDK
         id: package
         env:
-          SDK_ARTIFACT_NAME: llvm-sdk-ubuntu-24.04-${{ runner.arch }}
+          SDK_ARTIFACT_NAME: llvm-sdk-${{ inputs.runner }}-${{ runner.arch }}
           SDK_CACHE_KEY: ${{ steps.llvm-cache.outputs.cache-primary-key }}
         run: |
           SDK_ARTIFACT_DIR="${RUNNER_TEMP}/llvm-sdk-artifact"
@@ -72,7 +92,7 @@ jobs:
             -C "${LLVM_INSTALL_PREFIX}" . \
             -C "${SDK_ARTIFACT_DIR}" LICENSE-llvm.TXT LICENSE-clang.TXT
           cd "${SDK_ARTIFACT_DIR}"
-          sha256sum llvm-sdk.tar.gz > llvm-sdk.tar.gz.sha256
+          shasum -a 256 llvm-sdk.tar.gz > llvm-sdk.tar.gz.sha256
           printf 'llvm_revision=%s\ncache_key=%s\nproducer_commit=%s\n' \
             "${LLVM_REVISION}" \
             "${SDK_CACHE_KEY}" "${GITHUB_SHA}" > llvm-sdk-manifest.txt

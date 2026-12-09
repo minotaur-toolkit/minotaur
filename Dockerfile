@@ -46,8 +46,10 @@ WORKDIR $HOME
 
 # Build LLVM with RTTI and EH enabled (required by Alive2).
 COPY llvm-main-minotaur.patch /tmp/llvm-main-minotaur.patch
-RUN git clone --depth=1 \
-      https://github.com/llvm/llvm-project.git $HOME/llvm && \
+COPY .github/llvm-revision /tmp/llvm-revision
+RUN git init $HOME/llvm && \
+    git -C $HOME/llvm fetch --depth=1 https://github.com/llvm/llvm-project.git "$(cat /tmp/llvm-revision)" && \
+    git -C $HOME/llvm checkout --detach FETCH_HEAD && \
     cd $HOME/llvm && \
     git apply /tmp/llvm-main-minotaur.patch
 RUN cmake -G Ninja -B $HOME/llvm/build \
@@ -55,23 +57,27 @@ RUN cmake -G Ninja -B $HOME/llvm/build \
       -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release \
       -DLLVM_TARGETS_TO_BUILD=X86 \
       -DLLVM_ENABLE_ASSERTIONS=ON \
-      -DLLVM_ENABLE_PROJECTS="llvm;clang" \
+      -DLLVM_ENABLE_PROJECTS="llvm;clang" -DCLANG_ENABLE_CIR=OFF \
+      -DLLVM_ENABLE_Z3_SOLVER=OFF \
       $HOME/llvm/llvm && \
     ninja -C $HOME/llvm/build
 
-# Build Alive2.
-RUN git clone --depth=1 \
-      https://github.com/alivetoolkit/alive2.git $HOME/alive2 && \
+# Build the same Alive2 revision as the SDK-based CI jobs.
+COPY .github/alive2-revision /tmp/alive2-revision
+RUN git init $HOME/alive2 && \
+    git -C $HOME/alive2 fetch --depth=1 https://github.com/alivetoolkit/alive2.git "$(cat /tmp/alive2-revision)" && \
+    git -C $HOME/alive2 checkout --detach FETCH_HEAD && \
     cmake -G Ninja -B $HOME/alive2/build \
       -DLLVM_DIR=$HOME/llvm/build/lib/cmake/llvm \
       -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TV=1 \
       $HOME/alive2 && \
     ninja -C $HOME/alive2/build
 
-# Build Minotaur.
-RUN git clone --depth=1 \
-      https://github.com/minotaur-toolkit/minotaur.git \
-      $HOME/minotaur && \
+# CI passes the exact commit under test; manual builds default to code-cleanup.
+ARG MINOTAUR_REVISION=code-cleanup
+RUN git init $HOME/minotaur && \
+    git -C $HOME/minotaur fetch --depth=1 https://github.com/minotaur-toolkit/minotaur.git "${MINOTAUR_REVISION}" && \
+    git -C $HOME/minotaur checkout --detach FETCH_HEAD && \
     cmake -G Ninja -B $HOME/minotaur/build \
       -DALIVE2_SOURCE_DIR=$HOME/alive2 \
       -DALIVE2_BUILD_DIR=$HOME/alive2/build \

@@ -82,12 +82,15 @@ To run the test suite, use
 
 The reusable `.github/workflows/llvm-sdk.yml` workflow restores an installed LLVM
 SDK from the Actions cache and builds it only on a cache miss. It validates the
-SDK and uploads a `llvm-sdk-ubuntu-24.04-X64` artifact containing a tar archive,
-SHA256 checksum, LLVM/Clang licenses and source/cache provenance. Artifacts are
-retained for 30 days.
-The GCC 13/14 and Clang 18/19 jobs download and verify that same archive before
-building Alive2 and Minotaur. macOS is not in the CI matrix. The separate Docker
-workflow still builds the patched LLVM in `Dockerfile`.
+SDK and uploads a platform-specific artifact containing a tar archive, SHA256
+checksum, LLVM/Clang licenses and source/cache provenance. Artifacts are retained
+for 30 days. Ubuntu 24.04 GCC 13/14 and Clang 18/19 jobs share
+`llvm-sdk-ubuntu-24.04-X64`; the macOS 15 Intel Clang job uses
+`llvm-sdk-macos-15-intel-X64`. Each platform has a separate cache and builds LLVM
+only on a cache miss, with RTTI and exceptions enabled on both platforms.
+Consumers verify the archive before building Z3 5.5, Alive2 and Minotaur.
+The separate Docker workflow builds the patched LLVM in `Dockerfile`, uses the
+same dependency revisions, and builds the exact Minotaur commit under test.
 
 Another workflow in this repository can reuse the preparation job:
 
@@ -95,17 +98,23 @@ Another workflow in this repository can reuse the preparation job:
 jobs:
   llvm:
     uses: ./.github/workflows/llvm-sdk.yml
+    with:
+      runner: ubuntu-24.04 # or macos-15-intel
 ```
 
 Dependent jobs can download its `needs.llvm.outputs.artifact-name` using
 `actions/download-artifact@v4`; see `build.yml` for the checksum and extraction
-steps. The cache is an optimization: an eviction causes a rebuild, while the
+steps. When calling it with a runner matrix, download by platform-specific name
+as `build.yml` does; a matrix job's output names only one artifact.
+The cache is an optimization: an eviction causes a rebuild, while the
 artifact lets every job in a run consume the exact package that was validated.
 
 The tested LLVM and Alive2 commits are pinned in `.github/llvm-revision` and
 `.github/alive2-revision`. Update these together when testing newer upstream code.
 Changing the LLVM revision or `.github/scripts/build-llvm.sh` creates a new cache
-key. The SDK includes RTTI, exceptions, headers, shared libraries and the LLVM
+key. The macOS key also includes `.github/scripts/build-llvm-macos.sh`, which
+selects the Apple compiler and parallel build count. The SDK includes RTTI,
+exceptions, headers, shared libraries and the LLVM
 tools, with LLVM's own Z3 integration disabled. Both RTTI and exception handling
 are checked before the SDK is used, as required by Alive2's translation validation.
 The official LLVM 23.1.7 Linux X64 binary archive has both disabled, so it cannot
@@ -118,14 +127,15 @@ Minotaur. The shared `.github/scripts/validate-llvm.sh` check rejects such
 installations and checks that every required tool can run.
 
 To reuse a CI SDK locally on Ubuntu 24.04 x86_64, choose a run whose SDK preparation
-job succeeded and replace `RUN_ID` below. Extract into an empty installation
+job succeeded and replace `RUN_ID` below. On macOS 15 Intel, use the artifact name
+`llvm-sdk-macos-15-intel-X64` instead. Extract into an empty installation
 directory; the archive preserves executable permissions and library symlinks.
 The revision check ensures the SDK matches this checkout.
 
 ```bash
 gh run download RUN_ID --repo minotaur-toolkit/minotaur \
   --name llvm-sdk-ubuntu-24.04-X64 --dir llvm-sdk-download
-(cd llvm-sdk-download && sha256sum --check llvm-sdk.tar.gz.sha256)
+(cd llvm-sdk-download && shasum -a 256 --check llvm-sdk.tar.gz.sha256)
 LLVM_SDK_DIR="$HOME/.local/opt/minotaur-llvm-$(cat .github/llvm-revision)"
 mkdir -p "$HOME/.local/opt"
 mkdir "$LLVM_SDK_DIR"
