@@ -1,10 +1,10 @@
-; TEST-ARGS: -minotaur-enable-depth3 -minotaur-no-slice
+; TEST-ARGS: -minotaur-enable-depth3 -minotaur-no-slice -minotaur-query-to=5
 ; De Morgan with a unary leaf: ~bswap(x) & ~y -> ~(bswap(x) | y)
 ; 4 instructions -> 3 instructions (bswap + or + xor -1)
 ; Requires depth-3: output is xor(or(bswap(x), y), -1)
-; CHECK: [online] synthesized solution:
-; CHECK: call i64 @llvm.bswap.i64
-; CHECK: or i64
+; CHECK-FINAL: call i64 @llvm.bswap.i64
+; CHECK-FINAL: = or i64
+; CHECK-FINAL-REGEX: = xor i64 %[A-Za-z0-9_.]+, -1
 
 declare i64 @llvm.bswap.i64(i64)
 

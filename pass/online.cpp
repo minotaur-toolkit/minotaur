@@ -356,9 +356,16 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
       if (R.has_value()) {
         unordered_set<llvm::Function*> IntrinDecls;
         ValueToValueMapTy vmap;
-        auto *V = LLVMGen(ret, IntrinDecls).codeGen(R->I, vmap);
-        V = llvm::IRBuilder<>(ret).CreateBitCast(V, retI->getType());
-        retI->replaceAllUsesWith(V);
+        // Inference uses the clone; emit the verified rewrite in the original
+        // function, where its arguments and existing instructions belong.
+        for (auto Entry : vv) {
+          if (Entry.second)
+            vmap[Entry.second] = const_cast<llvm::Value*>(Entry.first);
+        }
+        auto *OriginalI = cast<Instruction>(vmap[retI]);
+        auto *V = LLVMGen(OriginalI, IntrinDecls).codeGen(R->I, vmap);
+        V = llvm::IRBuilder<>(OriginalI).CreateBitCast(V, OriginalI->getType());
+        OriginalI->replaceAllUsesWith(V);
         changed = true;
       }
     }

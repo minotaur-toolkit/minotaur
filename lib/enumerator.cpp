@@ -1975,9 +1975,10 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
     };
 
     map<vector<uint64_t>, unsigned> seen;
-    auto it = Sketches.begin();
-    while (it != Sketches.end()) {
-      auto &[G, RCs] = *it;
+    // Compact once after filtering. Erasing each duplicate separately shifts
+    // the remaining sketches repeatedly, consuming the slice's time budget.
+    std::erase_if(Sketches, [&](const Sketch &Sketch) {
+      auto &[G, RCs] = Sketch;
 
       vector<uint64_t> fingerprint;
       bool ok = true;
@@ -2001,13 +2002,12 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
       }
 
       if (ok && seen.count(fingerprint)) {
-        it = Sketches.erase(it);
         EARLY_PRUNED++;
-      } else {
-        if (ok) seen[fingerprint] = 1;
-        ++it;
+        return true;
       }
-    }
+      if (ok) seen[fingerprint] = 1;
+      return false;
+    });
   } else {
     debug() << "[enumerator] early dedup disabled for type "
             << *I->getType() << "\n";

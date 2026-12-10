@@ -9,6 +9,8 @@
   behavior. Preserve verifier state correctly across repeated calls.
 - Add deeper integer and vector-reduction synthesis, `icmp samesign` support,
   floating-point domain analysis and improved rewrite ordering.
+- Avoid quadratic duplicate filtering during deep synthesis.
+- Apply whole-function (`-minotaur-no-slice`) rewrites to the emitted function.
 - Compute native machine costs in process with LLVM MCA.
 - Provide Python Redis tools with cache versioning, source provenance and worker
   timeouts. Keep newly extracted cuts pending and preserve processed results
