@@ -1,6 +1,5 @@
 # CI and LLVM SDK reuse
 
-
 Each Build and Docker workflow run resolves the latest LLVM `main` and Alive2
 `master` commits through `.github/workflows/dependency-revisions.yml`. All jobs
 within that run use those exact SHAs, including both Linux and macOS in Build.
@@ -91,4 +90,3 @@ ALIVE2_REVISION="$ALIVE2_REVISION" LLVM_BUILD_DIR="$LLVM_SDK_DIR" Z3_PREFIX="$HO
 
 Z3 5.5.0, Alive2's build dependencies and a C++ compiler are still required locally;
 they are not included in the LLVM SDK.
-
