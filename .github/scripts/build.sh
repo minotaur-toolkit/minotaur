@@ -49,6 +49,8 @@ if [ "$(git -C "${ALIVE2_SOURCE_DIR}" rev-parse HEAD 2>/dev/null || true)" != "$
   git -C "${ALIVE2_SOURCE_DIR}" checkout --detach FETCH_HEAD
 fi
 
+bash "${ROOT_DIR}/.github/scripts/patch-alive2.sh" "${ALIVE2_SOURCE_DIR}"
+
 mkdir -p "${ALIVE2_BUILD_DIR}"
 cd "${ALIVE2_BUILD_DIR}"
 

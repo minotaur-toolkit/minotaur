@@ -34,8 +34,6 @@ jobs:
           context: .
           file: ./Dockerfile
           push: false
-          build-args: |
-            MINOTAUR_REVISION=${{ github.sha }}
           tags: minotaur:ci
 
       - name: Build (cache enabled)
@@ -45,8 +43,6 @@ jobs:
           context: .
           file: ./Dockerfile
           push: false
-          build-args: |
-            MINOTAUR_REVISION=${{ github.sha }}
           tags: minotaur:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -81,7 +81,7 @@ jobs:
 
           # Core deps
           sudo apt-get install -y --no-install-recommends \
-            re2c ninja-build libhiredis-dev redis-server python3-venv g++-13
+            re2c ninja-build libhiredis-dev redis-server python3-venv g++-13 libgtest-dev
 
           # LLVM apt repo (for clang-18/19)
           if [[ "${{ matrix.cxx_compiler }}" == "clang++-18" || "${{ matrix.cxx_compiler }}" == "clang++-19" ]]; then
@@ -114,7 +114,7 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install re2c ninja redis hiredis
+        run: brew install re2c ninja redis hiredis googletest coreutils
 
       - name: Install CMake
         run: |
@@ -126,13 +126,16 @@ jobs:
         run: |
           set -euxo pipefail
 
-          Z3_TAG="z3-5.5.0"
+          . "${GITHUB_WORKSPACE}/pinned-deps.env"
           Z3_SRC="${GITHUB_WORKSPACE}/z3-src"
           Z3_BUILD="${GITHUB_WORKSPACE}/z3-build"
           Z3_INSTALL="${GITHUB_WORKSPACE}/z3-install"
 
           rm -rf "${Z3_SRC}" "${Z3_BUILD}" "${Z3_INSTALL}"
-          git clone --depth 1 --branch "${Z3_TAG}" https://github.com/Z3Prover/z3.git "${Z3_SRC}"
+          git init "${Z3_SRC}"
+          git -C "${Z3_SRC}" fetch --depth 1 https://github.com/Z3Prover/z3.git "${MINOTAUR_Z3_REVISION}"
+          git -C "${Z3_SRC}" checkout --detach FETCH_HEAD
+          test "$(git -C "${Z3_SRC}" rev-parse HEAD)" = "${MINOTAUR_Z3_REVISION}"
 
           Z3_CMAKE_ARGS=(
             -G Ninja

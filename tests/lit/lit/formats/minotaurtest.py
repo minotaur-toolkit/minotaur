@@ -66,6 +66,7 @@ class MinotaurTest(TestFormat):
     self.regex_args = re.compile(r"(?:;|//)\s*TEST-ARGS:(.*)")
     self.regex_check = re.compile(r"(?:;|//)\s*CHECK:(.*)")
     self.regex_check_final = re.compile(r"(?:;|//)\s*CHECK-FINAL:(.*)")
+    self.regex_check_final_regex = re.compile(r"(?:;|//)\s*CHECK-FINAL-REGEX:(.*)")
     self.regex_check_not = re.compile(r"(?:;|//)\s*CHECK-NOT:(.*)")
     self.regex_errs_out = re.compile("ERROR:.*")
 
@@ -105,8 +106,11 @@ class MinotaurTest(TestFormat):
     # Check the emitted IR, excluding candidate/debug output. These checks must
     # succeed even if an unrelated candidate hit the solver timeout below.
     final_checks = [s.strip() for s in self.regex_check_final.findall(input)]
-    if final_checks:
+    final_patterns = [s.strip() for s in self.regex_check_final_regex.findall(input)]
+    has_final_checks = bool(final_checks or final_patterns)
+    if has_final_checks:
       missing = [s for s in final_checks if s not in out]
+      missing += [s for s in final_patterns if re.search(s, out, re.MULTILINE) is None]
       if exitCode != 0 or missing:
         return lit.Test.FAIL, (
           "Final IR check failed (exit " + str(exitCode) + ").\n"
@@ -118,7 +122,7 @@ class MinotaurTest(TestFormat):
     if xfail != None and output.find(xfail.group(1)) != -1:
       return lit.Test.XFAIL, ''
 
-    if is_timeout(output) and not final_checks:
+    if is_timeout(output) and not has_final_checks:
       return lit.Test.PASS, ''
 
     # CHECK / CHECK-NOT handling.
@@ -149,7 +153,7 @@ class MinotaurTest(TestFormat):
           return lit.Test.FAIL, msg
 
     expect_err = self.regex_errs.search(input)
-    if expect_err is None and xfail is None and not checks and not check_nots and not final_checks:
+    if expect_err is None and xfail is None and not checks and not check_nots and not has_final_checks:
       # If there's no other test, correctness of the transformation should be
       # checked.
       if exitCode == 0 and output.find(ok_string) != -1 and \

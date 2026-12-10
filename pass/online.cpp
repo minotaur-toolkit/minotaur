@@ -23,7 +23,11 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
 #include "llvm/Passes/PassBuilder.h"
+#if __has_include("llvm/Plugins/PassPlugin.h")
 #include "llvm/Plugins/PassPlugin.h"
+#else
+#include "llvm/Passes/PassPlugin.h"
+#endif
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -101,6 +105,11 @@ llvm::cl::opt<unsigned> redis_port(
     llvm::cl::desc("redis port number"),
     llvm::cl::init(6379));
 
+llvm::cl::opt<std::string> redis_socket(
+    "minotaur-redis-socket",
+    llvm::cl::desc("Redis UNIX socket (overrides the TCP port)"),
+    llvm::cl::init(""));
+
 llvm::cl::opt<bool> no_infer(
     "minotaur-no-infer",
     llvm::cl::desc("minotaur: do not run synthesizer"),
@@ -151,10 +160,17 @@ struct debug {
 };
 
 static optional<Rewrite>
-infer(Function &F, Instruction *I, redisContext *ctx, Enumerator &EN, parse::Parser &P) {
+infer(Function &F, Instruction *I, redisContext *ctx, Enumerator &EN,
+      parse::Parser &P, const CacheProvenance &Provenance) {
   string bytecode;
   llvm::raw_string_ostream bs(bytecode);
-  F.getParent()->print(bs, nullptr);
+  // Parsing a cached cut from a worker's temporary file changes its module ID
+  // and default source filename. Keep those paths out of the cache key;
+  // source provenance is stored separately in the Redis entry.
+  auto CacheModule = CloneModule(*F.getParent());
+  CacheModule->setModuleIdentifier("");
+  CacheModule->setSourceFileName("");
+  CacheModule->print(bs, nullptr);
   bs.flush();
 
   vector<Rewrite> RHSs;
@@ -171,7 +187,7 @@ infer(Function &F, Instruction *I, redisContext *ctx, Enumerator &EN, parse::Par
     std::string rewrite;
 
     if (minotaur::hGet(bytecode.c_str(), bytecode.size(), rewrite, ctx)) {
-      if (rewrite == "<no-sol>") {
+      if (rewrite == "<no-sol>" || rewrite == "<timeout>") {
         debug() << "[online] cache matched, but no solution found in "
                     "previous run, skipping function: "
                 << F.getName() << "\n";
@@ -193,9 +209,9 @@ infer(Function &F, Instruction *I, redisContext *ctx, Enumerator &EN, parse::Par
 
 
   if (no_infer) {
-  // in no_infer mode, we write no-sol and return
+  // Queue new cuts without replacing already processed cache entries.
     if (enable_caching && ctx) {
-      hSetNoSolution(bytecode.c_str(), bytecode.size(), ctx, F.getName());
+      hSetPending(bytecode.c_str(), bytecode.size(), ctx, Provenance);
     }
     debug() << "[online] skipping synthesizer\n";
     return nullopt;
@@ -206,7 +222,7 @@ infer(Function &F, Instruction *I, redisContext *ctx, Enumerator &EN, parse::Par
     RHSs = EN.solve(F, I);
     if (RHSs.empty()) {
       if (enable_caching && ctx)
-        hSetNoSolution(bytecode.c_str(), bytecode.size(), ctx, F.getName());
+        hSetNoSolution(bytecode.c_str(), bytecode.size(), ctx, Provenance);
       return nullopt;
     }
   }
@@ -223,7 +239,7 @@ infer(Function &F, Instruction *I, redisContext *ctx, Enumerator &EN, parse::Par
     rs.flush();
     hSetRewrite(bytecode.c_str(), bytecode.size(),
                 "", 0,
-                rewrite, ctx, R.CostAfter, R.CostBefore, F.getName());
+                rewrite, ctx, R.CostAfter, R.CostBefore, Provenance);
   }
   return R;
 }
@@ -290,7 +306,8 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
   redisContext *ctx = nullptr;
   bool caching = enable_caching;
   if (caching) {
-    ctx = redisConnect("127.0.0.1", redis_port);
+    ctx = redis_socket.empty() ? redisConnect("127.0.0.1", redis_port)
+                              : redisConnectUnix(redis_socket.c_str());
     if (!ctx || ctx->err) {
       debug() << "[online] redis connection failed"
               << (ctx ? (string(": ") + ctx->errstr) : "") << "\n";
@@ -333,7 +350,9 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
     } else {
       Enumerator EN;
       parse::Parser P(*newF);
-      auto R = infer(*newF, retI, ctx, EN, P);
+      CacheProvenance Provenance{F.getName(),
+                                 F.getParent()->getSourceFileName()};
+      auto R = infer(*newF, retI, ctx, EN, P, Provenance);
       if (R.has_value()) {
         unordered_set<llvm::Function*> IntrinDecls;
         ValueToValueMapTy vmap;
@@ -345,9 +364,17 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
     }
   } else {
     for (auto &BB : F) {
-      for (auto &I : make_early_inc_range(BB)) {
-        if (I.getType()->isVoidTy())
-          continue;
+      SmallVector<Instruction *, 32> WorkList;
+      for (auto &I : BB) {
+        if (!I.getType()->isVoidTy())
+          WorkList.push_back(&I);
+      }
+
+      // Visit users before defs so cross-width folds such as
+      // fptrunc(fmax(fpext x, fpext y)) can be attempted at the trunc root
+      // before earlier producer slices burn the entire slice budget.
+      for (auto It = WorkList.rbegin(); It != WorkList.rend(); ++It) {
+        auto &I = **It;
 
         minotaur::Slice S(F, LI, DT);
         auto NewF = S.extractExpr(I);
@@ -356,7 +383,9 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
 
         Enumerator EN;
         parse::Parser P(NewF->first);
-        auto R = infer(NewF->first, NewF->second, ctx, EN, P);
+        CacheProvenance Provenance{F.getName(),
+                                   F.getParent()->getSourceFileName()};
+        auto R = infer(NewF->first, NewF->second, ctx, EN, P, Provenance);
 
         if (!R.has_value())
           continue;

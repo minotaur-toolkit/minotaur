@@ -3,6 +3,4 @@ build/
 __pycache__/
 .git/
 dump.rdb
-*.txt
-!LICENSE.txt
-!README.txt
+build-*/

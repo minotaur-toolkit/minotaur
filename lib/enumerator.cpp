@@ -4,9 +4,11 @@
 #include "config.h"
 #include "enumerator.h"
 #include "expr.h"
+#include "fp-domain.h"
 #include "codegen.h"
 #include "cost.h"
 #include "interp.h"
+#include "rewrite-ordering.h"
 #include "utils.h"
 #include "type.h"
 
@@ -46,10 +48,96 @@ namespace minotaur {
 using debug = config::DebugStream<
     &config::debug_enumerator>;
 
+namespace {
+
+constexpr BinaryOp::Op DeepBinaryOps[] = {
+  BinaryOp::band,
+  BinaryOp::bor,
+  BinaryOp::bxor,
+  BinaryOp::lshr,
+  BinaryOp::ashr,
+  BinaryOp::shl,
+  BinaryOp::umax,
+  BinaryOp::umin,
+  BinaryOp::smax,
+  BinaryOp::smin,
+};
+
+constexpr BinaryOp::Op DeepCompareBinaryOps[] = {
+  BinaryOp::band,
+  BinaryOp::bor,
+  BinaryOp::bxor,
+  BinaryOp::add,
+  BinaryOp::sub,
+  BinaryOp::mul,
+  BinaryOp::sdiv,
+  BinaryOp::udiv,
+  BinaryOp::lshr,
+  BinaryOp::ashr,
+  BinaryOp::shl,
+  BinaryOp::umax,
+  BinaryOp::umin,
+  BinaryOp::smax,
+  BinaryOp::smin,
+};
+
+struct VectorReduceFamily {
+  VectorReduce::Op reduce_op;
+  BinaryOp::Op inner_op;
+};
+
+constexpr VectorReduce::Op VectorReduceOps[] = {
+  VectorReduce::add,
+  VectorReduce::mul,
+  VectorReduce::band,
+  VectorReduce::bor,
+  VectorReduce::bxor,
+};
+
+constexpr VectorReduceFamily VectorReduceFamilies[] = {
+  {VectorReduce::add,  BinaryOp::add},
+  {VectorReduce::mul,  BinaryOp::mul},
+  {VectorReduce::band, BinaryOp::band},
+  {VectorReduce::bor,  BinaryOp::bor},
+  {VectorReduce::bxor, BinaryOp::bxor},
+};
+
+constexpr bool supportsSameSign(ICmp::Cond Cond) {
+  switch (Cond) {
+  case ICmp::ult:
+  case ICmp::ule:
+  case ICmp::ugt:
+  case ICmp::uge:
+  case ICmp::slt:
+  case ICmp::sle:
+  case ICmp::sgt:
+  case ICmp::sge:
+    return true;
+  case ICmp::eq:
+  case ICmp::ne:
+    return false;
+  }
+  return false;
+}
+
+template <typename Fn>
+void forEachICmpVariant(Fn &&fn) {
+  for (unsigned C = ICmp::Cond::eq; C <= ICmp::Cond::sge; ++C) {
+    ICmp::Cond Cond = static_cast<ICmp::Cond>(C);
+    fn(Cond, false);
+    if (supportsSameSign(Cond))
+      fn(Cond, true);
+  }
+}
+
+} // namespace
+
 void Enumerator::findInputs(llvm::Function &F,
                             llvm::Instruction *root,
                             llvm::DominatorTree &DT) {
   for (auto &A : F.args()) {
+    if (A.use_empty())
+      continue;
     auto T = make_unique<Var>(&A);
     values.emplace_back(T.get());
     exprs.emplace_back(std::move(T));
@@ -218,6 +306,30 @@ bool Enumerator::getSketches(llvm::Value *V, vector<Sketch> &sketches) {
     exprs.emplace_back(std::move(EE));
   }
 
+  // vector_reduce_*
+  if (!expected.isFP() && expected.getLane() == 1) {
+    unsigned expected_bits = expected.getWidth();
+    if (expected_bits == 8 || expected_bits == 16 ||
+        expected_bits == 32 || expected_bits == 64) {
+      for (auto Op0 : Comps) {
+        auto op0_ty = Op0->getType();
+        if (op0_ty.isFP())
+          continue;
+        if (op0_ty.getLane() <= 1)
+          continue;
+        if (op0_ty.getBits() != expected_bits)
+          continue;
+
+        for (auto reduce_op : VectorReduceOps) {
+          set<ReservedConst*> RCs;
+          auto VR = make_unique<VectorReduce>(reduce_op, *Op0, op0_ty);
+          sketches.push_back(make_pair(VR.get(), std::move(RCs)));
+          exprs.emplace_back(std::move(VR));
+        }
+      }
+    }
+  }
+
   auto RC1 = make_unique<ReservedConst>(type::Null());
   Comps.emplace_back(RC1.get());
 
@@ -306,24 +418,23 @@ bool Enumerator::getSketches(llvm::Value *V, vector<Sketch> &sketches) {
         if (dynamic_cast<ReservedConst*>(*Op0) && dynamic_cast<Var*>(*Op1))
           continue;
 
-        //icmps
-        for (unsigned C = ICmp::Cond::eq; C <= ICmp::Cond::sge; ++C) {
-          ICmp::Cond Cond = static_cast<ICmp::Cond>(C);
+        // icmps
+        forEachICmpVariant([&](ICmp::Cond Cond, bool SameSign) {
           set<ReservedConst*> RCs;
           Value *I = nullptr, *J = nullptr;
 
           if (auto L = dynamic_cast<Var*>(*Op0)) {
             if (L->getType().getWidth() % expected.getWidth())
-              continue;
+              return;
 
             unsigned elem_bits = L->getType().getWidth() / lanes;
             if (elem_bits != 8 && elem_bits != 16 &&
                 elem_bits != 32 && elem_bits != 64)
-              continue;
+              return;
             // (icmp var, rc)
             if (dynamic_cast<ReservedConst*>(*Op1)) {
               if (Cond == ICmp::sle || Cond == ICmp::ule)
-                continue;
+                return;
               I = L;
               auto jty = type::IntegerVectorizable(lanes, elem_bits);
               auto T = make_unique<ReservedConst>(jty);
@@ -333,15 +444,15 @@ bool Enumerator::getSketches(llvm::Value *V, vector<Sketch> &sketches) {
             // (icmp var, var)
             } else if (auto R = dynamic_cast<Var*>(*Op1)) {
               if (L->getType().getWidth() != R->getType().getWidth())
-                continue;
+                return;
               I = *Op0;
               J = *Op1;
             } else UNREACHABLE();
           } else UNREACHABLE();
-          auto BO = make_unique<ICmp>(Cond, *I, *J, lanes);
+          auto BO = make_unique<ICmp>(Cond, *I, *J, lanes, SameSign);
           sketches.push_back(make_pair(BO.get(), std::move(RCs)));
           exprs.emplace_back(std::move(BO));
-        }
+        });
       }
     }
   }
@@ -664,6 +775,219 @@ bool Enumerator::getDepth2Sketches(
   if (expected.isFP())
     return true;
 
+  // For scalar i1 roots, deeper opportunities are usually
+  // compare-over-arithmetic shapes rather than boolean-only trees.
+  if (expected.getWidth() == 1) {
+    struct InnerExpr {
+      Value *expr;
+      set<ReservedConst*> rcs;
+    };
+
+    auto isScalarInt = [](const type &ty) {
+      if (ty.isFP() || ty.getLane() != 1)
+        return false;
+      unsigned w = ty.getWidth();
+      return w == 8 || w == 16 || w == 32 || w == 64;
+    };
+    auto isScalarIntSource = [](const type &ty) {
+      if (ty.isFP() || ty.getLane() != 1)
+        return false;
+      unsigned w = ty.getWidth();
+      return w == 1 || w == 8 || w == 16 || w == 32 || w == 64;
+    };
+
+    map<unsigned, vector<Value*>> leaves_by_bits;
+    for (auto *Value : values) {
+      if (!isScalarInt(Value->getType()))
+        continue;
+      leaves_by_bits[Value->getType().getWidth()].push_back(Value);
+    }
+
+    for (auto &[bits, leaves] : leaves_by_bits) {
+      type target_ty = type::Integer(bits);
+      vector<InnerExpr> inners;
+
+      for (auto *Leaf : leaves) {
+        for (unsigned K = UnaryOp::bitreverse;
+             K <= UnaryOp::cttz; ++K) {
+          UnaryOp::Op op = static_cast<UnaryOp::Op>(K);
+          auto U = make_unique<UnaryOp>(op, *Leaf, target_ty);
+          inners.push_back({U.get(), {}});
+          exprs.emplace_back(std::move(U));
+        }
+      }
+
+      for (auto *Value : values) {
+        auto from_ty = Value->getType();
+        if (!isScalarIntSource(from_ty) || from_ty.same_width(target_ty))
+          continue;
+
+        if (target_ty.getWidth() > from_ty.getWidth() &&
+            target_ty.getWidth() % from_ty.getWidth() == 0) {
+          auto SExt = make_unique<IntConversion>(
+              IntConversion::sext, *Value, 1,
+              from_ty.getBits(), target_ty.getBits());
+          inners.push_back({SExt.get(), {}});
+          exprs.emplace_back(std::move(SExt));
+
+          auto ZExt = make_unique<IntConversion>(
+              IntConversion::zext, *Value, 1,
+              from_ty.getBits(), target_ty.getBits());
+          inners.push_back({ZExt.get(), {}});
+          exprs.emplace_back(std::move(ZExt));
+        } else if (target_ty.getWidth() < from_ty.getWidth() &&
+                   from_ty.getWidth() % target_ty.getWidth() == 0) {
+          auto Trunc = make_unique<IntConversion>(
+              IntConversion::trunc, *Value, 1,
+              from_ty.getBits(), target_ty.getBits());
+          inners.push_back({Trunc.get(), {}});
+          exprs.emplace_back(std::move(Trunc));
+        }
+      }
+
+      for (auto op : DeepCompareBinaryOps) {
+        for (auto *Op0 : leaves) {
+          for (auto *Op1 : leaves) {
+            if (BinaryOp::isCommutative(op) && Op1 < Op0)
+              continue;
+            auto B = make_unique<BinaryOp>(
+                op, *Op0, *Op1, target_ty);
+            inners.push_back({B.get(), {}});
+            exprs.emplace_back(std::move(B));
+          }
+        }
+      }
+
+      for (auto op : DeepCompareBinaryOps) {
+        if (op == BinaryOp::sub)
+          continue;
+        for (auto *Op0 : leaves) {
+          auto RC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> rcs;
+          rcs.insert(RC.get());
+          auto B = make_unique<BinaryOp>(
+              op, *Op0, *RC, target_ty);
+          inners.push_back({B.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(RC));
+          exprs.emplace_back(std::move(B));
+        }
+      }
+
+      for (auto *Cond : values) {
+        if (!Cond->getType().isBool())
+          continue;
+        for (auto *TrueV : leaves) {
+          for (auto *FalseV : leaves) {
+            if (TrueV == FalseV)
+              continue;
+            auto S = make_unique<Select>(*Cond, *TrueV, *FalseV);
+            inners.push_back({S.get(), {}});
+            exprs.emplace_back(std::move(S));
+          }
+
+          auto FalseRC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> false_rcs;
+          false_rcs.insert(FalseRC.get());
+          auto FalseSel = make_unique<Select>(*Cond, *TrueV, *FalseRC);
+          inners.push_back({FalseSel.get(), std::move(false_rcs)});
+          exprs.emplace_back(std::move(FalseRC));
+          exprs.emplace_back(std::move(FalseSel));
+
+          auto TrueRC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> true_rcs;
+          true_rcs.insert(TrueRC.get());
+          auto TrueSel = make_unique<Select>(*Cond, *TrueRC, *TrueV);
+          inners.push_back({TrueSel.get(), std::move(true_rcs)});
+          exprs.emplace_back(std::move(TrueRC));
+          exprs.emplace_back(std::move(TrueSel));
+        }
+      }
+
+      for (auto &inner : inners) {
+        for (auto *Leaf : leaves) {
+          forEachICmpVariant([&](ICmp::Cond Cond, bool SameSign) {
+            {
+              set<ReservedConst*> rcs(inner.rcs);
+              auto Cmp = make_unique<ICmp>(
+                  Cond, *inner.expr, *Leaf, 1, SameSign);
+              sketches.push_back({Cmp.get(), std::move(rcs)});
+              exprs.emplace_back(std::move(Cmp));
+            }
+            {
+              set<ReservedConst*> rcs(inner.rcs);
+              auto Cmp = make_unique<ICmp>(
+                  Cond, *Leaf, *inner.expr, 1, SameSign);
+              sketches.push_back({Cmp.get(), std::move(rcs)});
+              exprs.emplace_back(std::move(Cmp));
+            }
+          });
+        }
+
+        if (!inner.rcs.empty())
+          continue;
+
+        forEachICmpVariant([&](ICmp::Cond Cond, bool SameSign) {
+          if (Cond == ICmp::sle || Cond == ICmp::ule)
+            return;
+
+          auto RC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> rcs;
+          rcs.insert(RC.get());
+          auto Cmp = make_unique<ICmp>(
+              Cond, *inner.expr, *RC, 1, SameSign);
+          sketches.push_back({Cmp.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(RC));
+          exprs.emplace_back(std::move(Cmp));
+        });
+      }
+    }
+
+    return true;
+  }
+
+  if (expected.getLane() == 1) {
+    unsigned expected_bits = expected.getWidth();
+    if (expected_bits == 8 || expected_bits == 16 ||
+        expected_bits == 32 || expected_bits == 64) {
+      std::map<std::pair<unsigned, unsigned>, std::vector<Value*>> vector_leaves;
+      for (auto *Leaf : values) {
+        auto leaf_ty = Leaf->getType();
+        if (leaf_ty.isFP() || leaf_ty.getLane() <= 1)
+          continue;
+        if (leaf_ty.getBits() != expected_bits)
+          continue;
+        vector_leaves[{leaf_ty.getLane(), leaf_ty.getBits()}].push_back(Leaf);
+      }
+
+      for (auto &[key, leaves] : vector_leaves) {
+        type vec_ty = type::IntegerVectorizable(key.first, key.second);
+        for (auto family : VectorReduceFamilies) {
+          auto worktys = getBinaryOpWorkTypes(vec_ty, family.inner_op);
+          for (auto &workty : worktys) {
+            if (workty != vec_ty)
+              continue;
+            for (auto *Op0 : leaves) {
+              for (auto *Op1 : leaves) {
+                if (BinaryOp::isCommutative(family.inner_op) && Op1 < Op0)
+                  continue;
+                auto Inner = make_unique<BinaryOp>(
+                    family.inner_op, *Op0, *Op1, workty);
+                auto *InnerPtr = Inner.get();
+                exprs.emplace_back(std::move(Inner));
+
+                set<ReservedConst*> rcs;
+                auto Reduce = make_unique<VectorReduce>(
+                    family.reduce_op, *InnerPtr, vec_ty);
+                sketches.push_back({Reduce.get(), std::move(rcs)});
+                exprs.emplace_back(std::move(Reduce));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Step 1: build depth-1 inner expressions (var op var)
   // and (var op const) that match the expected width.
   struct InnerExpr {
@@ -689,9 +1013,7 @@ bool Enumerator::getDepth2Sketches(
   }
 
   // Inner binary ops: (var op var)
-  for (unsigned K = BinaryOp::band;
-       K <= BinaryOp::shl; ++K) {
-    BinaryOp::Op op = static_cast<BinaryOp::Op>(K);
+  for (auto op : DeepBinaryOps) {
     if (expected.getBits() == 1 && !BinaryOp::isLogical(op))
       continue;
     auto worktys = getBinaryOpWorkTypes(expected, op);
@@ -714,9 +1036,7 @@ bool Enumerator::getDepth2Sketches(
   }
 
   // Inner binary ops: (var op const)
-  for (unsigned K = BinaryOp::band;
-       K <= BinaryOp::shl; ++K) {
-    BinaryOp::Op op = static_cast<BinaryOp::Op>(K);
+  for (auto op : DeepBinaryOps) {
     if (op == BinaryOp::sub)
       continue; // sub x, c == add x, -c
     if (expected.getBits() == 1 && !BinaryOp::isLogical(op))
@@ -738,16 +1058,49 @@ bool Enumerator::getDepth2Sketches(
     }
   }
 
+  // Inner selects: select(cond, var, var/const)
+  for (auto *Cond : values) {
+    if (!Cond->getType().isBool())
+      continue;
+    for (auto *TrueV : values) {
+      if (!expected.same_width(TrueV->getType()))
+        continue;
+      for (auto *FalseV : values) {
+        if (!expected.same_width(FalseV->getType()))
+          continue;
+        if (TrueV == FalseV)
+          continue;
+        auto S = make_unique<Select>(*Cond, *TrueV, *FalseV);
+        inners.push_back({S.get(), {}});
+        exprs.emplace_back(std::move(S));
+      }
+
+      auto FalseRC = make_unique<ReservedConst>(expected);
+      set<ReservedConst*> false_rcs;
+      false_rcs.insert(FalseRC.get());
+      auto FalseSel = make_unique<Select>(*Cond, *TrueV, *FalseRC);
+      inners.push_back({FalseSel.get(), std::move(false_rcs)});
+      exprs.emplace_back(std::move(FalseRC));
+      exprs.emplace_back(std::move(FalseSel));
+
+      auto TrueRC = make_unique<ReservedConst>(expected);
+      set<ReservedConst*> true_rcs;
+      true_rcs.insert(TrueRC.get());
+      auto TrueSel = make_unique<Select>(*Cond, *TrueRC, *TrueV);
+      inners.push_back({TrueSel.get(), std::move(true_rcs)});
+      exprs.emplace_back(std::move(TrueRC));
+      exprs.emplace_back(std::move(TrueSel));
+    }
+  }
+
   debug() << "[enumerator] depth-2: " << inners.size()
           << " inner expressions\n";
 
   // Step 2: compose — apply a second operation layer.
   // outer_op(inner, var) and outer_op(inner, const)
-  // Limit: only integer non-FP binary ops as outer.
+  // Limit: deep bitwise/minmax ops plus select.
   for (auto &inner : inners) {
-    for (unsigned K = BinaryOp::band;
-         K <= BinaryOp::shl; ++K) {
-      BinaryOp::Op op = static_cast<BinaryOp::Op>(K);
+    for (auto op : DeepBinaryOps) {
       if (expected.getBits() == 1 &&
           !BinaryOp::isLogical(op))
         continue;
@@ -785,6 +1138,47 @@ bool Enumerator::getDepth2Sketches(
     }
   }
 
+  // select(cond, inner, var/const) and select(cond, var/const, inner)
+  for (auto &inner : inners) {
+    for (auto *Cond : values) {
+      if (!Cond->getType().isBool())
+        continue;
+      for (auto *V : values) {
+        if (!expected.same_width(V->getType()))
+          continue;
+        {
+          set<ReservedConst*> rcs(inner.rcs);
+          auto S = make_unique<Select>(*Cond, *inner.expr, *V);
+          sketches.push_back({S.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(S));
+        }
+        {
+          set<ReservedConst*> rcs(inner.rcs);
+          auto S = make_unique<Select>(*Cond, *V, *inner.expr);
+          sketches.push_back({S.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(S));
+        }
+      }
+      if (inner.rcs.empty()) {
+        auto FalseRC = make_unique<ReservedConst>(expected);
+        set<ReservedConst*> false_rcs;
+        false_rcs.insert(FalseRC.get());
+        auto FalseSel = make_unique<Select>(*Cond, *inner.expr, *FalseRC);
+        sketches.push_back({FalseSel.get(), std::move(false_rcs)});
+        exprs.emplace_back(std::move(FalseRC));
+        exprs.emplace_back(std::move(FalseSel));
+
+        auto TrueRC = make_unique<ReservedConst>(expected);
+        set<ReservedConst*> true_rcs;
+        true_rcs.insert(TrueRC.get());
+        auto TrueSel = make_unique<Select>(*Cond, *TrueRC, *inner.expr);
+        sketches.push_back({TrueSel.get(), std::move(true_rcs)});
+        exprs.emplace_back(std::move(TrueRC));
+        exprs.emplace_back(std::move(TrueSel));
+      }
+    }
+  }
+
   // Also: unary(inner) compositions — e.g. ctpop(and(x,y))
   for (auto &inner : inners) {
     if (!inner.rcs.empty())
@@ -815,6 +1209,349 @@ bool Enumerator::getDepth3Sketches(
   if (expected.isFP())
     return true;
 
+  if (expected.getWidth() == 1) {
+    static const uint64_t primes[] = {
+      2, 3, 5, 7, 11, 13, 17, 19
+    };
+    static const uint64_t seeds[] = {
+      0, 1, UINT64_MAX, 100,
+    };
+    constexpr unsigned nseeds =
+        sizeof(seeds) / sizeof(seeds[0]);
+
+    struct InnerExpr {
+      Value *expr;
+      set<ReservedConst*> rcs;
+    };
+    struct D2Expr {
+      Value *expr;
+      set<ReservedConst*> rcs;
+    };
+
+    auto isScalarInt = [](const type &ty) {
+      if (ty.isFP() || ty.getLane() != 1)
+        return false;
+      unsigned w = ty.getWidth();
+      return w == 8 || w == 16 || w == 32 || w == 64;
+    };
+    auto isScalarIntSource = [](const type &ty) {
+      if (ty.isFP() || ty.getLane() != 1)
+        return false;
+      unsigned w = ty.getWidth();
+      return w == 1 || w == 8 || w == 16 || w == 32 || w == 64;
+    };
+
+    map<unsigned, vector<Value*>> leaves_by_bits;
+    for (auto *Value : values) {
+      if (!isScalarInt(Value->getType()))
+        continue;
+      leaves_by_bits[Value->getType().getWidth()].push_back(Value);
+    }
+
+    for (auto &[bits, leaves] : leaves_by_bits) {
+      type target_ty = type::Integer(bits);
+      vector<InnerExpr> d1exprs;
+
+      for (auto *Leaf : leaves) {
+        for (unsigned K = UnaryOp::bitreverse;
+             K <= UnaryOp::cttz; ++K) {
+          UnaryOp::Op op = static_cast<UnaryOp::Op>(K);
+          auto U = make_unique<UnaryOp>(op, *Leaf, target_ty);
+          d1exprs.push_back({U.get(), {}});
+          exprs.emplace_back(std::move(U));
+        }
+      }
+
+      for (auto *Value : values) {
+        auto from_ty = Value->getType();
+        if (!isScalarIntSource(from_ty) || from_ty.same_width(target_ty))
+          continue;
+
+        if (target_ty.getWidth() > from_ty.getWidth() &&
+            target_ty.getWidth() % from_ty.getWidth() == 0) {
+          auto SExt = make_unique<IntConversion>(
+              IntConversion::sext, *Value, 1,
+              from_ty.getBits(), target_ty.getBits());
+          d1exprs.push_back({SExt.get(), {}});
+          exprs.emplace_back(std::move(SExt));
+
+          auto ZExt = make_unique<IntConversion>(
+              IntConversion::zext, *Value, 1,
+              from_ty.getBits(), target_ty.getBits());
+          d1exprs.push_back({ZExt.get(), {}});
+          exprs.emplace_back(std::move(ZExt));
+        } else if (target_ty.getWidth() < from_ty.getWidth() &&
+                   from_ty.getWidth() % target_ty.getWidth() == 0) {
+          auto Trunc = make_unique<IntConversion>(
+              IntConversion::trunc, *Value, 1,
+              from_ty.getBits(), target_ty.getBits());
+          d1exprs.push_back({Trunc.get(), {}});
+          exprs.emplace_back(std::move(Trunc));
+        }
+      }
+
+      for (auto op : DeepCompareBinaryOps) {
+        for (auto *Op0 : leaves) {
+          for (auto *Op1 : leaves) {
+            if (BinaryOp::isCommutative(op) && Op1 < Op0)
+              continue;
+            auto B = make_unique<BinaryOp>(
+                op, *Op0, *Op1, target_ty);
+            d1exprs.push_back({B.get(), {}});
+            exprs.emplace_back(std::move(B));
+          }
+        }
+      }
+
+      for (auto op : DeepCompareBinaryOps) {
+        if (op == BinaryOp::sub)
+          continue;
+        for (auto *Op0 : leaves) {
+          auto RC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> rcs;
+          rcs.insert(RC.get());
+          auto B = make_unique<BinaryOp>(
+              op, *Op0, *RC, target_ty);
+          d1exprs.push_back({B.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(RC));
+          exprs.emplace_back(std::move(B));
+        }
+      }
+
+      for (auto *Cond : values) {
+        if (!Cond->getType().isBool())
+          continue;
+        for (auto *TrueV : leaves) {
+          for (auto *FalseV : leaves) {
+            if (TrueV == FalseV)
+              continue;
+            auto S = make_unique<Select>(*Cond, *TrueV, *FalseV);
+            d1exprs.push_back({S.get(), {}});
+            exprs.emplace_back(std::move(S));
+          }
+
+          auto FalseRC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> false_rcs;
+          false_rcs.insert(FalseRC.get());
+          auto FalseSel = make_unique<Select>(*Cond, *TrueV, *FalseRC);
+          d1exprs.push_back({FalseSel.get(), std::move(false_rcs)});
+          exprs.emplace_back(std::move(FalseRC));
+          exprs.emplace_back(std::move(FalseSel));
+
+          auto TrueRC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> true_rcs;
+          true_rcs.insert(TrueRC.get());
+          auto TrueSel = make_unique<Select>(*Cond, *TrueRC, *TrueV);
+          d1exprs.push_back({TrueSel.get(), std::move(true_rcs)});
+          exprs.emplace_back(std::move(TrueRC));
+          exprs.emplace_back(std::move(TrueSel));
+        }
+      }
+
+      vector<D2Expr> d2exprs;
+      map<vector<uint64_t>, bool> d2seen;
+      auto addDepth2Expr = [&](unique_ptr<Inst> I,
+                               set<ReservedConst*> rcs) {
+        Value *Expr = static_cast<Value*>(I.get());
+        if (rcs.empty()) {
+          vector<uint64_t> fp;
+          bool ok = true;
+          for (unsigned si = 0; si < nseeds; ++si) {
+            Interpreter interp;
+            unsigned vi = 0;
+            for (auto *V : values) {
+              unsigned w = V->getType().getWidth();
+              uint64_t v = seeds[si] +
+                  primes[vi % 8] * (vi + 1);
+              if (w < 64)
+                v &= (1ULL << w) - 1;
+              interp.bind(V, llvm::APInt(w, v));
+              vi++;
+            }
+            auto r = interp.eval(Expr);
+            if (!r) {
+              ok = false;
+              break;
+            }
+            fp.push_back(r->getLimitedValue());
+          }
+          if (ok && !d2seen.count(fp)) {
+            d2seen[fp] = true;
+            d2exprs.push_back({Expr, {}});
+          }
+        } else {
+          d2exprs.push_back({Expr, std::move(rcs)});
+        }
+        exprs.emplace_back(std::move(I));
+      };
+
+      for (auto &inner : d1exprs) {
+        for (unsigned K = UnaryOp::bitreverse;
+             K <= UnaryOp::cttz; ++K) {
+          UnaryOp::Op op = static_cast<UnaryOp::Op>(K);
+          auto U = make_unique<UnaryOp>(op, *inner.expr, target_ty);
+          addDepth2Expr(std::move(U), set<ReservedConst*>(inner.rcs));
+        }
+
+        for (auto op : DeepCompareBinaryOps) {
+          for (auto *Leaf : leaves) {
+            {
+              set<ReservedConst*> rcs(inner.rcs);
+              auto B = make_unique<BinaryOp>(
+                  op, *inner.expr, *Leaf, target_ty);
+              addDepth2Expr(std::move(B), std::move(rcs));
+            }
+            {
+              set<ReservedConst*> rcs(inner.rcs);
+              auto B = make_unique<BinaryOp>(
+                  op, *Leaf, *inner.expr, target_ty);
+              addDepth2Expr(std::move(B), std::move(rcs));
+            }
+          }
+
+          if (inner.rcs.empty() && op != BinaryOp::sub) {
+            auto RC = make_unique<ReservedConst>(target_ty);
+            set<ReservedConst*> rcs;
+            rcs.insert(RC.get());
+            auto B = make_unique<BinaryOp>(
+                op, *inner.expr, *RC, target_ty);
+            exprs.emplace_back(std::move(RC));
+            addDepth2Expr(std::move(B), std::move(rcs));
+          }
+        }
+
+        for (auto *Cond : values) {
+          if (!Cond->getType().isBool())
+            continue;
+          for (auto *Leaf : leaves) {
+            {
+              set<ReservedConst*> rcs(inner.rcs);
+              auto S = make_unique<Select>(*Cond, *inner.expr, *Leaf);
+              addDepth2Expr(std::move(S), std::move(rcs));
+            }
+            {
+              set<ReservedConst*> rcs(inner.rcs);
+              auto S = make_unique<Select>(*Cond, *Leaf, *inner.expr);
+              addDepth2Expr(std::move(S), std::move(rcs));
+            }
+          }
+
+          if (inner.rcs.empty()) {
+            auto FalseRC = make_unique<ReservedConst>(target_ty);
+            set<ReservedConst*> false_rcs;
+            false_rcs.insert(FalseRC.get());
+            auto FalseSel = make_unique<Select>(
+                *Cond, *inner.expr, *FalseRC);
+            exprs.emplace_back(std::move(FalseRC));
+            addDepth2Expr(std::move(FalseSel), std::move(false_rcs));
+
+            auto TrueRC = make_unique<ReservedConst>(target_ty);
+            set<ReservedConst*> true_rcs;
+            true_rcs.insert(TrueRC.get());
+            auto TrueSel = make_unique<Select>(
+                *Cond, *TrueRC, *inner.expr);
+            exprs.emplace_back(std::move(TrueRC));
+            addDepth2Expr(std::move(TrueSel), std::move(true_rcs));
+          }
+        }
+      }
+
+      for (auto &d2 : d2exprs) {
+        for (auto *Leaf : leaves) {
+          forEachICmpVariant([&](ICmp::Cond Cond, bool SameSign) {
+            {
+              set<ReservedConst*> rcs(d2.rcs);
+              auto Cmp = make_unique<ICmp>(
+                  Cond, *d2.expr, *Leaf, 1, SameSign);
+              sketches.push_back({Cmp.get(), std::move(rcs)});
+              exprs.emplace_back(std::move(Cmp));
+            }
+            {
+              set<ReservedConst*> rcs(d2.rcs);
+              auto Cmp = make_unique<ICmp>(
+                  Cond, *Leaf, *d2.expr, 1, SameSign);
+              sketches.push_back({Cmp.get(), std::move(rcs)});
+              exprs.emplace_back(std::move(Cmp));
+            }
+          });
+        }
+
+        if (!d2.rcs.empty())
+          continue;
+
+        forEachICmpVariant([&](ICmp::Cond Cond, bool SameSign) {
+          if (Cond == ICmp::sle || Cond == ICmp::ule)
+            return;
+
+          auto RC = make_unique<ReservedConst>(target_ty);
+          set<ReservedConst*> rcs;
+          rcs.insert(RC.get());
+          auto Cmp = make_unique<ICmp>(
+              Cond, *d2.expr, *RC, 1, SameSign);
+          sketches.push_back({Cmp.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(RC));
+          exprs.emplace_back(std::move(Cmp));
+        });
+      }
+    }
+
+    return true;
+  }
+
+  if (expected.getLane() == 1) {
+    unsigned expected_bits = expected.getWidth();
+    if (expected_bits == 8 || expected_bits == 16 ||
+        expected_bits == 32 || expected_bits == 64) {
+      std::map<std::pair<unsigned, unsigned>, std::vector<Value*>> vector_leaves;
+      for (auto *Leaf : values) {
+        auto leaf_ty = Leaf->getType();
+        if (leaf_ty.isFP() || leaf_ty.getLane() <= 1)
+          continue;
+        if (leaf_ty.getBits() != expected_bits)
+          continue;
+        vector_leaves[{leaf_ty.getLane(), leaf_ty.getBits()}].push_back(Leaf);
+      }
+
+      for (auto &[key, leaves] : vector_leaves) {
+        type vec_ty = type::IntegerVectorizable(key.first, key.second);
+        for (auto family : VectorReduceFamilies) {
+          auto worktys = getBinaryOpWorkTypes(vec_ty, family.inner_op);
+          for (auto &workty : worktys) {
+            if (workty != vec_ty)
+              continue;
+
+            std::vector<Value*> d2exprs;
+            for (auto *Op0 : leaves) {
+              for (auto *Op1 : leaves) {
+                if (BinaryOp::isCommutative(family.inner_op) && Op1 < Op0)
+                  continue;
+                auto D2 = make_unique<BinaryOp>(
+                    family.inner_op, *Op0, *Op1, workty);
+                d2exprs.push_back(D2.get());
+                exprs.emplace_back(std::move(D2));
+              }
+            }
+
+            for (auto *D2 : d2exprs) {
+              for (auto *Leaf : leaves) {
+                auto D3 = make_unique<BinaryOp>(
+                    family.inner_op, *D2, *Leaf, workty);
+                auto *D3Ptr = D3.get();
+                exprs.emplace_back(std::move(D3));
+
+                set<ReservedConst*> rcs;
+                auto Reduce = make_unique<VectorReduce>(
+                    family.reduce_op, *D3Ptr, vec_ty);
+                sketches.push_back({Reduce.get(), std::move(rcs)});
+                exprs.emplace_back(std::move(Reduce));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Only worthwhile for types with enough entropy
   // for fingerprint dedup to be reliable.
   if (expected.getWidth() <= 32)
@@ -837,6 +1574,36 @@ bool Enumerator::getDepth3Sketches(
   };
   vector<D2Expr> d2exprs;
   map<vector<uint64_t>, bool> d2seen;
+
+  auto addDepth2Expr = [&](unique_ptr<Inst> I) {
+    Value *Expr = static_cast<Value*>(I.get());
+    vector<uint64_t> fp;
+    bool ok = true;
+    for (unsigned si = 0; si < nseeds; ++si) {
+      Interpreter interp;
+      unsigned vi = 0;
+      for (auto *V : values) {
+        unsigned w = V->getType().getWidth();
+        uint64_t v = seeds[si] +
+            primes[vi % 8] * (vi + 1);
+        if (w < 64)
+          v &= (1ULL << w) - 1;
+        interp.bind(V, llvm::APInt(w, v));
+        vi++;
+      }
+      auto r = interp.eval(Expr);
+      if (!r) {
+        ok = false;
+        break;
+      }
+      fp.push_back(r->getLimitedValue());
+    }
+    if (ok && !d2seen.count(fp)) {
+      d2seen[fp] = true;
+      d2exprs.push_back(D2Expr{Expr, std::move(fp)});
+    }
+    exprs.emplace_back(std::move(I));
+  };
 
   // Generate depth-1 inner ops (vars + unary(var))
   vector<Value*> d1vars;
@@ -861,9 +1628,7 @@ bool Enumerator::getDepth3Sketches(
   }
 
   // Generate depth-2 by composing depth-1
-  for (unsigned K = BinaryOp::band;
-       K <= BinaryOp::shl; ++K) {
-    BinaryOp::Op op = static_cast<BinaryOp::Op>(K);
+  for (auto op : DeepBinaryOps) {
     if (expected.getBits() == 1 &&
         !BinaryOp::isLogical(op))
       continue;
@@ -877,32 +1642,27 @@ bool Enumerator::getDepth3Sketches(
             continue;
           if (BinaryOp::isCommutative(op) && Op1 < Op0)
             continue;
-          auto B = make_unique<BinaryOp>(
-              op, *Op0, *Op1, workty);
-          // Fingerprint for dedup
-          vector<uint64_t> fp;
-          bool ok = true;
-          for (unsigned si = 0; si < nseeds; ++si) {
-            Interpreter interp;
-            unsigned vi = 0;
-            for (auto *V : values) {
-              unsigned w = V->getType().getWidth();
-              uint64_t v = seeds[si] +
-                  primes[vi % 8] * (vi + 1);
-              if (w < 64) v &= (1ULL << w) - 1;
-              interp.bind(V, llvm::APInt(w, v));
-              vi++;
-            }
-            auto r = interp.eval(B.get());
-            if (!r) { ok = false; break; }
-            fp.push_back(r->getLimitedValue());
-          }
-          if (ok && !d2seen.count(fp)) {
-            d2seen[fp] = true;
-            d2exprs.push_back({B.get(), fp});
-          }
-          exprs.emplace_back(std::move(B));
+          auto B = make_unique<BinaryOp>(op, *Op0, *Op1, workty);
+          addDepth2Expr(std::move(B));
         }
+      }
+    }
+  }
+
+  // Generate depth-2 selects over depth-1 values/unary expressions.
+  for (auto *Cond : values) {
+    if (!Cond->getType().isBool())
+      continue;
+    for (auto *TrueV : d1exprs) {
+      if (!expected.same_width(TrueV->getType()))
+        continue;
+      for (auto *FalseV : d1exprs) {
+        if (!expected.same_width(FalseV->getType()))
+          continue;
+        if (TrueV == FalseV)
+          continue;
+        auto S = make_unique<Select>(*Cond, *TrueV, *FalseV);
+        addDepth2Expr(std::move(S));
       }
     }
   }
@@ -913,9 +1673,7 @@ bool Enumerator::getDepth3Sketches(
   // Step 2: compose depth-2 expressions into depth-3
   // outer_op(d2_expr, var) and outer_op(d2_expr, const)
   for (auto &d2 : d2exprs) {
-    for (unsigned K = BinaryOp::band;
-         K <= BinaryOp::shl; ++K) {
-      BinaryOp::Op op = static_cast<BinaryOp::Op>(K);
+    for (auto op : DeepBinaryOps) {
       if (expected.getBits() == 1 &&
           !BinaryOp::isLogical(op))
         continue;
@@ -944,6 +1702,43 @@ bool Enumerator::getDepth3Sketches(
         exprs.emplace_back(std::move(B));
       }
     }
+
+    for (auto *Cond : values) {
+      if (!Cond->getType().isBool())
+        continue;
+      for (auto *V : values) {
+        if (!expected.same_width(V->getType()))
+          continue;
+        {
+          set<ReservedConst*> rcs;
+          auto S = make_unique<Select>(*Cond, *d2.expr, *V);
+          sketches.push_back({S.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(S));
+        }
+        {
+          set<ReservedConst*> rcs;
+          auto S = make_unique<Select>(*Cond, *V, *d2.expr);
+          sketches.push_back({S.get(), std::move(rcs)});
+          exprs.emplace_back(std::move(S));
+        }
+      }
+
+      auto FalseRC = make_unique<ReservedConst>(expected);
+      set<ReservedConst*> false_rcs;
+      false_rcs.insert(FalseRC.get());
+      auto FalseSel = make_unique<Select>(*Cond, *d2.expr, *FalseRC);
+      sketches.push_back({FalseSel.get(), std::move(false_rcs)});
+      exprs.emplace_back(std::move(FalseRC));
+      exprs.emplace_back(std::move(FalseSel));
+
+      auto TrueRC = make_unique<ReservedConst>(expected);
+      set<ReservedConst*> true_rcs;
+      true_rcs.insert(TrueRC.get());
+      auto TrueSel = make_unique<Select>(*Cond, *TrueRC, *d2.expr);
+      sketches.push_back({TrueSel.get(), std::move(true_rcs)});
+      exprs.emplace_back(std::move(TrueRC));
+      exprs.emplace_back(std::move(TrueSel));
+    }
   }
 
   return true;
@@ -953,8 +1748,67 @@ using Candidate = tuple<llvm::Function*, llvm::Function*, Inst*,
                         unordered_map<const llvm::Argument*, ReservedConst*>,
                         bool>;
 
+static unsigned countUsedSourceArgs(const llvm::Function &F) {
+  unsigned Count = 0;
+  for (auto &A : F.args()) {
+    if (!A.use_empty())
+      ++Count;
+  }
+  return Count;
+}
+
 static bool approx(const Candidate &f1, const Candidate &f2) {
-  return get_approx_cost(get<0>(f1)) < get_approx_cost(get<0>(f2));
+  auto ExpectedDistinctVars = countUsedSourceArgs(*get<1>(f1));
+  SearchOrderingContext Ctx{ExpectedDistinctVars};
+  if (preferInstForSearch(*get<2>(f1), *get<2>(f2), Ctx))
+    return true;
+  if (preferInstForSearch(*get<2>(f2), *get<2>(f1), Ctx))
+    return false;
+
+  unsigned cost1 = get_approx_cost(get<0>(f1));
+  unsigned cost2 = get_approx_cost(get<0>(f2));
+  if (cost1 != cost2)
+    return cost1 < cost2;
+
+  return false;
+}
+
+vector<string> Enumerator::enumerateSketchStringsForTesting(
+    llvm::Function &F, llvm::Instruction *I,
+    bool args_only, bool enable_depth2,
+    bool enable_depth3) {
+  values.clear();
+  exprs.clear();
+
+  if (args_only) {
+    for (auto &A : F.args()) {
+      auto T = make_unique<Var>(&A);
+      values.emplace_back(T.get());
+      exprs.emplace_back(std::move(T));
+    }
+  } else {
+    llvm::DominatorTree DT(F);
+    DT.recalculate(F);
+    findInputs(F, I, DT);
+  }
+
+  vector<Sketch> Sketches;
+  getSketches(&*I, Sketches);
+  if (enable_depth2)
+    getDepth2Sketches(&*I, Sketches);
+  if (enable_depth3)
+    getDepth3Sketches(&*I, Sketches);
+
+  vector<string> Result;
+  Result.reserve(Sketches.size());
+  for (auto &[Sketch, _] : Sketches) {
+    string S;
+    llvm::raw_string_ostream OS(S);
+    OS << *Sketch;
+    OS.flush();
+    Result.push_back(std::move(S));
+  }
+  return Result;
 }
 
 static llvm::Intrinsic::ID narrowingMinMax(llvm::Instruction *I) {
@@ -991,6 +1845,12 @@ static bool isNarrowedMinMax(const Candidate &C, llvm::Intrinsic::ID ID,
 
 vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   unsigned CANDIDATES = 0, PRUNED = 0, GOOD = 0;
+  unsigned APPROX_PRUNED = 0, ILLFORMED_PRUNED = 0;
+  unsigned FP_DOMAIN_PRUNED = 0;
+  unsigned VERIFY_EXCEPTIONS = 0;
+  unsigned ZERO_COST_SKIPPED = 0;
+  unsigned MACHINE_COST_REJECTED = 0;
+  unsigned ACCEPTED = 0;
   vector<Rewrite> ret;
 
   debug() << "[enumerator] working on slice\n" << F << "\n";
@@ -1009,14 +1869,29 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   llvm::Triple Triple = llvm::Triple(F.getParent()->getTargetTriple());
   llvm::TargetLibraryInfoWrapperPass TLI(Triple);
 
-  unsigned costBefore = get_machine_cost(&F);
+  unsigned costBefore =
+      config::ignore_machine_cost ? src_cost : get_machine_cost(&F);
 
   unsigned Width = I->getType()->getScalarSizeInBits();
   llvm::KnownBits KnownI(Width);
   if (I->getType()->isIntOrIntVectorTy())
     computeKnownBits(I, KnownI, DL);
+  FPValueDomain SourceFPDomain = analyzeFPValueDomain(*I);
 
   findInputs(F, I, DT);
+  debug() << "[enumerator] root=" << *I
+          << ", scalar_width=" << Width
+          << ", input_leaves=" << values.size()
+          << ", depth2=" << (config::enable_depth2 ? "on" : "off")
+          << ", depth3=" << (config::enable_depth3 ? "on" : "off")
+          << "\n";
+  if (SourceFPDomain.IsFP) {
+    debug() << "[enumerator] fp-domain: source origin="
+            << (SourceFPDomain.mustBeSelector() ? "selector"
+                : SourceFPDomain.mustBeFresh() ? "fresh"
+                                               : "unknown")
+            << ", leaves=" << SourceFPDomain.DistinctLeaves << "\n";
+  }
 
   vector<Sketch> Sketches;
 
@@ -1043,15 +1918,22 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   }
 
   getSketches(&*I, Sketches);
-  unsigned depth1_count = Sketches.size();
-  if (config::enable_depth2)
+  unsigned base_sketches = Sketches.size();
+  unsigned depth2_sketches = 0, depth3_sketches = 0;
+  if (config::enable_depth2) {
+    unsigned before = Sketches.size();
     getDepth2Sketches(&*I, Sketches);
-  if (config::enable_depth3)
+    depth2_sketches = Sketches.size() - before;
+  }
+  if (config::enable_depth3) {
+    unsigned before = Sketches.size();
     getDepth3Sketches(&*I, Sketches);
-  debug() << "[enumerator] " << depth1_count
-          << " depth-1 + "
-          << (Sketches.size() - depth1_count)
-          << " depth-2 sketches\n";
+    depth3_sketches = Sketches.size() - before;
+  }
+  debug() << "[enumerator] sketch counts: base=" << base_sketches
+          << ", depth2=" << depth2_sketches
+          << ", depth3=" << depth3_sketches
+          << ", total=" << Sketches.size() << "\n";
   for (auto &Sketch : Sketches) {
     debug() << *Sketch.first << "\n";
   }
@@ -1126,9 +2008,13 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
         ++it;
       }
     }
+  } else {
+    debug() << "[enumerator] early dedup disabled for type "
+            << *I->getType() << "\n";
   }
   debug() << "[enumerator] early dedup pruned "
-          << EARLY_PRUNED << " sketches\n";
+          << EARLY_PRUNED << " sketches, remaining="
+          << Sketches.size() << "\n";
 
   unsigned CI = 0;
 
@@ -1139,6 +2025,12 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   for (auto &Sketch : Sketches) {
     bool HaveC = !Sketch.second.empty();
     auto &G = Sketch.first;
+    auto TargetFPDomain = analyzeFPValueDomain(*G);
+    if (fpDomainsContradict(SourceFPDomain, TargetFPDomain)) {
+      FP_DOMAIN_PRUNED++;
+      debug() << "[enumerator] skip candidate: fp-domain contradiction\n";
+      continue;
+    }
     llvm::ValueToValueMapTy VMap;
 
     llvm::SmallVector<llvm::Type*, 8> Args;
@@ -1204,10 +2096,15 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
 
     bool skip = false;
     if (illformed) {
+      ILLFORMED_PRUNED++;
       debug() << "Error tgt found: " << err
               << "\n" << *Tgt;
       skip = true;
     } else if (tgt_cost >= src_cost) {
+      APPROX_PRUNED++;
+      debug() << "[enumerator] skip candidate: approx_cost(tgt)="
+              << tgt_cost << " >= approx_cost(src)="
+              << src_cost << "\n";
       skip = true;
     }
 
@@ -1369,8 +2266,8 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
     }
   }
   // Try direct min/max precision reductions before cheap integer bitcasts can
-  // exhaust the slice budget. This changes search order only: Alive2 still
-  // verifies every candidate, including its NaN and signed-zero behavior.
+  // exhaust the slice budget. This changes search order only; candidates still
+  // require a transport proof or Alive2 verification.
   auto NarrowingID = narrowingMinMax(I);
   std::stable_sort(Fns.begin(), Fns.end(), [&](const Candidate &A,
                                              const Candidate &B) {
@@ -1380,11 +2277,16 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   });
   // llvm functions -> alive2 functions
   auto iter = Fns.begin();
+  unsigned VerifiedCandidates = 0;
+  const unsigned TotalQueued = Fns.size();
 
   for (;iter != Fns.end();) {
     auto &[Tgt, Src, G, ArgConst, HaveC] = *iter;
+    ++VerifiedCandidates;
     unsigned tgt_cost = get_approx_cost(Tgt);
-    debug() << "[enumerator] approx_cost(tgt) = " << tgt_cost
+    debug() << "[enumerator] candidate " << VerifiedCandidates
+            << "/" << TotalQueued
+            << ": approx_cost(tgt) = " << tgt_cost
             << ", approx_cost(src) = " << src_cost <<"\n";
     debug() << *Tgt;
 
@@ -1393,13 +2295,27 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
 
     try {
       if (!HaveC) {
-        AliveEngine AE(TLI);
-        Good = AE.compareFunctions(*Src, *Tgt);
+        switch (classifyFPTransportRelation(*I, *G)) {
+        case FPTransportRelation::Equivalent:
+          debug() << "[enumerator] accepted by fp transport proof\n";
+          Good = true;
+          break;
+        case FPTransportRelation::Inequivalent:
+          debug() << "[enumerator] rejected by fp transport proof\n";
+          Good = false;
+          break;
+        case FPTransportRelation::Unknown: {
+          AliveEngine AE(TLI);
+          Good = AE.compareFunctions(*Src, *Tgt);
+          break;
+        }
+        }
       } else {
         AliveEngine AE(TLI);
         Good = AE.constantSynthesis(*Src, *Tgt, ConstantResults);
       }
     } catch (const AliveException &E) {
+      VERIFY_EXCEPTIONS++;
       debug() << E.msg << "\n";
       // "slow vcgen" means the candidate is too complex to verify quickly;
       // fall through to cleanup and try the next candidate.
@@ -1436,18 +2352,22 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
         }
       }
 
-      unsigned costAfter = get_machine_cost(Tgt);
+      unsigned costAfter =
+          config::ignore_machine_cost ? tgt_cost : get_machine_cost(Tgt);
 
       debug() << "[enumerator] optimized ir (uops=" << costAfter <<")"
               << ", original cost (uops=" << costBefore << "), \n"
               << *Tgt << "\n";
 
       if (!costAfter || !costBefore) {
+        ZERO_COST_SKIPPED++;
         debug() << "[enumerator] cost is zero, skip\n";
       } else if (config::ignore_machine_cost || costAfter < costBefore) {
         debug () << "[enumerator] successfully synthesized rhs\n";
         ret.emplace_back(R, costAfter, costBefore);
+        ACCEPTED++;
       } else {
+        MACHINE_COST_REJECTED++;
         debug() << "[enumerator] successfully synthesized rhs, "
                 << "however, rhs is more expensive than lhs\n";
       }
@@ -1461,10 +2381,6 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
 
     unsigned Duration = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - start).count();
-    if ((config::return_first_solution && Good)) {
-      debug() << "[enumerator] returning first solution\n";
-      break;
-    }
     if (Duration > config::slice_to) {
       debug() << "[enumerator] timeout for candidate, skipping\n";
       break;
@@ -1478,13 +2394,27 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
     Tgt->eraseFromParent();
   }
 
-  debug() << "[enumerator] #Candidates = " << CANDIDATES
-          << ", #Pruned = " << PRUNED
-          << ", #Good = " << GOOD << "\n";
+  auto DurationMs = std::chrono::duration_cast<
+      std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start).count();
+  debug() << "[enumerator] summary: candidates=" << CANDIDATES
+          << ", approx_pruned=" << APPROX_PRUNED
+          << ", illformed_pruned=" << ILLFORMED_PRUNED
+          << ", fp_domain_pruned=" << FP_DOMAIN_PRUNED
+          << ", concrete_pruned=" << PRUNED
+          << ", verified_equiv=" << GOOD
+          << ", verify_exceptions=" << VERIFY_EXCEPTIONS
+          << ", machine_cost_rejected=" << MACHINE_COST_REJECTED
+          << ", zero_cost_skipped=" << ZERO_COST_SKIPPED
+          << ", accepted=" << ACCEPTED
+          << ", elapsed_ms=" << DurationMs << "\n";
 
   std::stable_sort(ret.begin(), ret.end(),
     [](const Rewrite &a, const Rewrite &b) {
-      return a.CostAfter < b.CostAfter;
+      if (a.CostAfter != b.CostAfter)
+        return a.CostAfter < b.CostAfter;
+
+      return preferInstForSameCost(*a.I, *b.I);
     });
 
   for (auto &R : ret) {

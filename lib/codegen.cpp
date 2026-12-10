@@ -290,6 +290,8 @@ LLVMGen::codeGenImpl(Inst *I, ValueToValueMapTy &VMap) {
       r = Builder.CreateICmp(CmpInst::ICMP_SGE, op0, op1, "isge");
       break;
     }
+    if (IC->hasSameSign())
+      cast<ICmpInst>(r)->setSameSign();
     return r;
 
   } else if (auto FC = dynamic_cast<FCmp*>(I)) {
@@ -412,6 +414,22 @@ LLVMGen::codeGenImpl(Inst *I, ValueToValueMapTy &VMap) {
     op1 = bitcastTo(op1, op_ty->getScalarType());
     auto idx = codeGenImpl(IE->getIndex(), VMap);
     return Builder.CreateInsertElement(op0, op1, idx, "ie");
+  } else if (auto VR = dynamic_cast<VectorReduce*>(I)) {
+    auto op0 = codeGenImpl(VR->getVector(), VMap);
+    llvm::Type *op_ty = VR->getInputTy().toLLVM(Ctx);
+    op0 = bitcastTo(op0, op_ty);
+    Intrinsic::ID iid;
+    switch (VR->getOpcode()) {
+    case VectorReduce::add:  iid = Intrinsic::vector_reduce_add; break;
+    case VectorReduce::mul:  iid = Intrinsic::vector_reduce_mul; break;
+    case VectorReduce::band: iid = Intrinsic::vector_reduce_and; break;
+    case VectorReduce::bor:  iid = Intrinsic::vector_reduce_or;  break;
+    case VectorReduce::bxor: iid = Intrinsic::vector_reduce_xor; break;
+    default: llvm_unreachable("Unknown vector reduction opcode");
+    }
+    auto *CI = Builder.CreateIntrinsicWithoutFolding(iid, {op_ty}, {op0});
+    IntrinsicDecls.insert(CI->getCalledFunction());
+    return CI;
   } else if (auto S = dynamic_cast<Select*>(I)) {
     auto cond = codeGenImpl(S->getCond(), VMap);
     auto op0 = codeGenImpl(S->getLHS(), VMap);

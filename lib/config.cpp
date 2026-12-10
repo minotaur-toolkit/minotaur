@@ -5,8 +5,6 @@
 #include "llvm/Support/raw_ostream.h"
 
 
-#define xstr(s) str(s)
-#define str(s) #s
 
 static llvm::raw_ostream *debug_os = &llvm::nulls();
 
@@ -24,7 +22,6 @@ bool ignore_machine_cost = false;
 bool smt_verbose = false;
 bool disable_avx512 = true;
 bool show_stats = false;
-bool return_first_solution = false;
 bool enable_depth2 = false;
 bool enable_depth3 = false;
 
@@ -41,9 +38,8 @@ void set_debug(llvm::raw_ostream &os) {
 }
 
 const char minotaur_version[] = {
-  xstr(MINOTAUR_VERSION_MACRO)
+  MINOTAUR_VERSION
 };
 
 } // namespace config
 } // namespace minotaur
-

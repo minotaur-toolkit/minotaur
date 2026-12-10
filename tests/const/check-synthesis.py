@@ -10,7 +10,8 @@ def main():
     tool = Path(sys.argv[1]).resolve()
     tests = (
         ("maxnum-snan.constsyn.ll", 0, "Transformation seems to be correct!"),
-        ("maxnum-snan-invalid.constsyn.ll", 1, "ERROR: Value mismatch"),
+        ("maxnum-snan-invalid.constsyn.ll", 1,
+         "constant synthesis model did not survive concrete re-verification"),
     )
     for name, expected_status, expected_message in tests:
         result = subprocess.run(

@@ -3,12 +3,11 @@ FROM ubuntu:24.04
 # Install base and project-specific dependencies in a single layer.
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
+      ca-certificates \
       build-essential \
       git \
       libgtest-dev \
       libhiredis-dev \
-      libbsd-resource-perl \
-      libredis-perl \
       ninja-build \
       python3 \
       python3-venv \
@@ -22,10 +21,13 @@ RUN python3 -m venv /opt/cmake && \
     /opt/cmake/bin/python -m pip install --no-cache-dir cmake==3.31.10
 ENV PATH="/opt/cmake/bin:${PATH}"
 
-# Build and install Z3 from source (pinned tag).
-ARG Z3_TAG=z3-5.5.0
-RUN git clone --depth 1 --branch ${Z3_TAG} \
-      https://github.com/Z3Prover/z3.git /tmp/z3 && \
+# Z3 5.5.0 is the only supported solver; share the exact pin with CI.
+COPY pinned-deps.env /tmp/pinned-deps.env
+RUN . /tmp/pinned-deps.env && \
+    git init /tmp/z3 && \
+    git -C /tmp/z3 fetch --depth 1 https://github.com/Z3Prover/z3.git "${MINOTAUR_Z3_REVISION}" && \
+    git -C /tmp/z3 checkout --detach FETCH_HEAD && \
+    test "$(git -C /tmp/z3 rev-parse HEAD)" = "${MINOTAUR_Z3_REVISION}" && \
     cmake -S /tmp/z3 -B /tmp/z3/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/usr/local \
@@ -45,13 +47,10 @@ ENV HOME=/home/dev
 WORKDIR $HOME
 
 # Build LLVM with RTTI and EH enabled (required by Alive2).
-COPY llvm-main-minotaur.patch /tmp/llvm-main-minotaur.patch
 COPY .github/llvm-revision .github/alive2-revision /tmp/
 RUN git init $HOME/llvm && \
     git -C $HOME/llvm fetch --depth=1 https://github.com/llvm/llvm-project.git "$(cat /tmp/llvm-revision)" && \
-    git -C $HOME/llvm checkout --detach FETCH_HEAD && \
-    cd $HOME/llvm && \
-    git apply /tmp/llvm-main-minotaur.patch
+    git -C $HOME/llvm checkout --detach FETCH_HEAD
 RUN cmake -G Ninja -B $HOME/llvm/build \
       -DLLVM_ENABLE_RTTI=ON -DLLVM_ENABLE_EH=ON \
       -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release \
@@ -63,28 +62,29 @@ RUN cmake -G Ninja -B $HOME/llvm/build \
     ninja -C $HOME/llvm/build
 
 # Build Alive2 from this workflow run's selected revision.
+COPY .github/patches/alive2-reset-llvm-utils-cache.patch /tmp/minotaur-build/.github/patches/alive2-reset-llvm-utils-cache.patch
+COPY .github/scripts/patch-alive2.sh /tmp/minotaur-build/.github/scripts/patch-alive2.sh
 RUN git init $HOME/alive2 && \
     git -C $HOME/alive2 fetch --depth=1 https://github.com/alivetoolkit/alive2.git "$(cat /tmp/alive2-revision)" && \
     git -C $HOME/alive2 checkout --detach FETCH_HEAD && \
+    bash /tmp/minotaur-build/.github/scripts/patch-alive2.sh $HOME/alive2 && \
     cmake -G Ninja -B $HOME/alive2/build \
       -DLLVM_DIR=$HOME/llvm/build/lib/cmake/llvm \
       -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TV=1 \
       $HOME/alive2 && \
     ninja -C $HOME/alive2/build
 
-# CI passes the exact commit under test; manual builds default to code-cleanup.
-ARG MINOTAUR_REVISION=code-cleanup
-RUN git init $HOME/minotaur && \
-    git -C $HOME/minotaur fetch --depth=1 https://github.com/minotaur-toolkit/minotaur.git "${MINOTAUR_REVISION}" && \
-    git -C $HOME/minotaur checkout --detach FETCH_HEAD && \
-    cmake -G Ninja -B $HOME/minotaur/build \
+# Build the checked-out source, including source archives and pull requests.
+COPY --chown=dev:dev . $HOME/minotaur
+RUN cmake -G Ninja -S $HOME/minotaur -B $HOME/minotaur/build \
       -DALIVE2_SOURCE_DIR=$HOME/alive2 \
       -DALIVE2_BUILD_DIR=$HOME/alive2/build \
       -DCMAKE_PREFIX_PATH=$HOME/llvm/build \
       -DCMAKE_EXPORT_COMPILE_COMMANDS=1 \
-      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-      $HOME/minotaur && \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo && \
     ninja -C $HOME/minotaur/build
+
+ENV PATH=/home/dev/minotaur/build:/home/dev/alive2/build:/home/dev/llvm/build/bin:${PATH}
 
 CMD ["bash", "-lc", \
      "redis-server --save '' --appendonly no --dir /tmp --daemonize yes && exec bash"]
