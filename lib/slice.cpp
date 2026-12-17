@@ -35,13 +35,17 @@ using namespace std;
 using debug = minotaur::config::DebugStream<
     &minotaur::config::debug_slicer>;
 
-static bool isUnsupportedTy(llvm::Type *ty) {
-  Type *el_ty = ty->getScalarType();
-
-  bool isAggregateTyUnsupported = ty->isStructTy() || ty->isScalableTy();
-  bool isElementTyUnsupported = el_ty->isPointerTy() || el_ty->isX86_AMXTy() ||
-                                el_ty->isX86_FP80Ty() || el_ty->isPPC_FP128Ty();
-  return isAggregateTyUnsupported || isElementTyUnsupported;
+// The slicer only handles integers, IEEE floating-point numbers and
+// fixed-length vectors of those. Everything else (pointers, tokens,
+// aggregates, scalable vectors, x86_fp80, ppc_fp128, ...) is left out, so an
+// unfamiliar type is skipped instead of producing an invalid slice.
+static bool isSupportedTy(llvm::Type *ty) {
+  if (auto *vty = dyn_cast<VectorType>(ty)) {
+    if (!isa<FixedVectorType>(vty))
+      return false;
+    ty = vty->getElementType();
+  }
+  return ty->isIntegerTy() || ty->isIEEELikeFPTy();
 }
 
 // Find all basic blocks on any CFG path from `current` back
@@ -93,9 +97,8 @@ optional<pair<reference_wrapper<Function>, Instruction*>>
 Slice::extractExpr(Value &v) {
   debug() << "[slicer] slicing value " << v << ">>>\n";
 
-  Type *vsty = v.getType()->getScalarType();
-  if (isUnsupportedTy(vsty)) {
-    debug() << "[slicer] unsupported type " << *vsty << "\n";
+  if (!isSupportedTy(v.getType())) {
+    debug() << "[slicer] unsupported type " << *v.getType() << "\n";
     return nullopt;
   }
 
@@ -167,6 +170,13 @@ Slice::extractExpr(Value &v) {
           continue;
         }
 
+        // bundle operands (e.g. a convergence token) are not arguments, so
+        // the operand checks below would not see them
+        if (call->hasOperandBundles()) {
+          debug() << "[slicer] call with operand bundles\n";
+          continue;
+        }
+
         if (!m) {
           m = std::make_unique<Module>("", ctx);
           m->setDataLayout(f.getParent()->getDataLayout());
@@ -227,7 +237,7 @@ Slice::extractExpr(Value &v) {
           }
         }
         auto op_ty = op->getType();
-        if (isUnsupportedTy(op_ty)) {
+        if (!isSupportedTy(op_ty)) {
           debug() << "[slicer] found instruction with operands with type "
                   << *op_ty <<"\n";
           haveUnknownOperand = true;

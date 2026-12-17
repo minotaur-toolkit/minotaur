@@ -223,6 +223,11 @@ target_link_libraries(rewrite-ordering-tests
   PRIVATE synthesizer ${MINOTAUR_GTEST_TARGETS}
           ${ALIVE_LIBS} ${Z3_LIBRARIES} ${LLVM_LIBS})
 
+add_llvm_executable(slice-tests
+  "unit-tests/slice-tests.cpp")
+target_link_libraries(slice-tests
+  PRIVATE slice ${MINOTAUR_GTEST_TARGETS} ${LLVM_LIBS})
+
 add_llvm_executable(fp-domain-tests
   "unit-tests/fp-domain-tests.cpp")
 target_link_libraries(fp-domain-tests
@@ -308,7 +313,8 @@ set(MINOTAUR_UNIT_TEST_TARGETS
   alive-compare-tests
   interp-tests
   rewrite-ordering-tests
-  fp-domain-tests)
+  fp-domain-tests
+  slice-tests)
 
 add_test(NAME enumerator-tests
          COMMAND $<TARGET_FILE:enumerator-tests>)
@@ -324,6 +330,8 @@ add_test(NAME rewrite-ordering-tests
          COMMAND $<TARGET_FILE:rewrite-ordering-tests>)
 add_test(NAME fp-domain-tests
          COMMAND $<TARGET_FILE:fp-domain-tests>)
+add_test(NAME slice-tests
+         COMMAND $<TARGET_FILE:slice-tests>)
 
 if (ENABLE_PARSE_TESTS)
   list(APPEND MINOTAUR_UNIT_TEST_TARGETS parse-tests)
