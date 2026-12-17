@@ -138,6 +138,34 @@ TEST(SliceTest, DoesNotFollowPhiWithUnreachableIncomingBlock) {
   EXPECT_FALSE(R.Sliced);
 }
 
+TEST(SliceTest, SkipsIrreducibleCycles) {
+  // %one and %two form a cycle with two entries, which LoopInfo does not
+  // report as a loop.
+  const char *IR = R"(
+    declare i1 @c()
+    define i64 @f(i64 %i) {
+    entry:
+      %b = call i1 @c()
+      br i1 %b, label %one, label %two
+    one:
+      %x = phi i64 [ %i, %entry ], [ %y, %two ]
+      %p = call i1 @c()
+      br i1 %p, label %two, label %end
+    two:
+      %y = phi i64 [ %i, %entry ], [ %x, %one ]
+      %q = call i1 @c()
+      br i1 %q, label %one, label %end
+    end:
+      %f = phi i64 [ %x, %one ], [ %y, %two ]
+      ret i64 %f
+    })";
+  // Following both incoming values of %f would pull the whole cycle in.
+  EXPECT_FALSE(slice(IR, "f").Sliced);
+  // Inside the cycle the other phi stays an argument, so these are fine.
+  EXPECT_TRUE(slice(IR, "x").Sliced);
+  EXPECT_TRUE(slice(IR, "y").Sliced);
+}
+
 TEST(SliceTest, SkipsAggregateValues) {
   EXPECT_FALSE(slice(R"(
     @gv = external global i8

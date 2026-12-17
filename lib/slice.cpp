@@ -4,6 +4,7 @@
 #include "slice.h"
 #include "utils.h"
 
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -518,9 +519,23 @@ Slice::extractExpr(Value &v) {
     }
   }
 
-  if (block_without_preds.empty()) {
-    report_fatal_error("[slicer] no entry block found, terminating\n");
-  }
+  // A slice that cannot be used is thrown away, and the caller moves on to
+  // the next value: a malformed slice must never stop the compilation.
+  auto discard = [&](const char *reason) {
+    debug() << "[slicer] " << reason << ", skipping\n";
+    for (BasicBlock *bb : cloned_blocks)
+      if (!bb->getParent())
+        bb->insertInto(F);
+    if (!sinkbb->getParent())
+      sinkbb->insertInto(F);
+    F->eraseFromParent();
+    return nullopt;
+  };
+
+  // every block is on a cycle that LoopInfo does not describe, e.g. an
+  // irreducible one
+  if (block_without_preds.empty())
+    return discard("no entry block found");
 
   for (auto bb : block_without_preds) {
     for (auto &I : make_early_inc_range(*bb)) {
@@ -540,10 +555,8 @@ Slice::extractExpr(Value &v) {
       sw->addCase(ConstantInt::get(IntegerType::get(ctx, 16), case_id++), no_pred);
     }
   }
-  else if (block_without_preds.size() == 1) {
+  else {
     entry = *block_without_preds.begin();
-  } else {
-    report_fatal_error("[slicer] no entry block found, terminating\n");
   }
 
   entry->insertInto(F);
@@ -559,14 +572,12 @@ Slice::extractExpr(Value &v) {
 
   sinkbb->insertInto(F);
 
-  DominatorTree FDT = DominatorTree();
-  FDT.recalculate(*F);
-  LoopInfoBase<BasicBlock, Loop> FLI;
-  FLI.analyze(FDT);
-
-  // make sure sliced function is loop free.
-  if (!FLI.empty())
-    report_fatal_error("[slicer] a loop is generated, terminating\n");
+  // make sure sliced function is loop free. LoopInfo only finds natural
+  // loops, so look for any cycle in the CFG.
+  for (auto scc = scc_begin(F); !scc.isAtEnd(); ++scc) {
+    if (scc.hasCycle())
+      return discard("a loop is generated");
+  }
 
   eliminate_dead_code(*F);
   // validate the created function
@@ -574,8 +585,8 @@ Slice::extractExpr(Value &v) {
   raw_string_ostream err_stream(err);
   bool illformed = verifyFunction(*F, &err_stream);
   if (illformed) {
-    llvm::errs() << err << "\n" << *F;
-    report_fatal_error("[slicer] illformed function generated, terminating\n");
+    debug() << err << "\n" << *F;
+    return discard("illformed function generated");
   }
 
   debug()<< *F << "\n" << "<<< end of %" << v.getName() << " <<<\n";
