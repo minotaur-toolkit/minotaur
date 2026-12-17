@@ -106,6 +106,13 @@ Slice::extractExpr(Value &v) {
   Instruction *vi = cast<Instruction>(&v);
   BasicBlock *vbb = vi->getParent();
 
+  // Unreachable code need not be in SSA form (an instruction may use itself)
+  // and optimizing it is pointless.
+  if (!DT.isReachableFromEntry(vbb)) {
+    debug() << "[slicer] value is in an unreachable block, skipping\n";
+    return nullopt;
+  }
+
   Loop *loopv = LI.getLoopFor(vbb);
   if (loopv) {
     debug() << "[slicer] value is in " << *loopv;
@@ -144,6 +151,9 @@ Slice::extractExpr(Value &v) {
 
     if (Instruction *i = dyn_cast<Instruction>(w)) {
       BasicBlock *ibb = i->getParent();
+      if (!DT.isReachableFromEntry(ibb))
+        continue;
+
       Loop *loopi = LI.getLoopFor(ibb);
 
       // do not harvest instructions beyond loop boundry.
@@ -199,7 +209,7 @@ Slice::extractExpr(Value &v) {
           for (unsigned i = 0; i < incomes; i++) {
             BasicBlock *block = phi->getIncomingBlock(i);
             Loop *loopphi = LI.getLoopFor(block);
-            if (loopphi != loopv) {
+            if (loopphi != loopv || !DT.isReachableFromEntry(block)) {
               phiHasUnknownIncome = true;
               break;
             }

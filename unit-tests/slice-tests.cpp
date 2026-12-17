@@ -112,6 +112,32 @@ TEST(SliceTest, SkipsCallsWithOperandBundles) {
   EXPECT_EQ(R.Text.find("ctpop"), std::string::npos);
 }
 
+TEST(SliceTest, SkipsUnreachableBlocks) {
+  EXPECT_FALSE(slice(R"(
+    define i32 @f() {
+    entry:
+      ret i32 0
+    dead:
+      %r = add i32 %r, 1
+      br label %dead
+    })", "r").Sliced);
+}
+
+TEST(SliceTest, DoesNotFollowPhiWithUnreachableIncomingBlock) {
+  auto R = slice(R"(
+    define i1 @f(i32 %a) {
+    entry:
+      %c = icmp sgt i32 %a, 0
+      br label %join
+    join:
+      %r = phi i1 [ %c, %dead ], [ true, %entry ]
+      ret i1 %r
+    dead:
+      br label %join
+    })", "r");
+  EXPECT_FALSE(R.Sliced);
+}
+
 TEST(SliceTest, SkipsAggregateValues) {
   EXPECT_FALSE(slice(R"(
     @gv = external global i8
