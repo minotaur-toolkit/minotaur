@@ -149,6 +149,29 @@ static bool dom_check(llvm::Value *V, DominatorTree &DT, llvm::Use &U) {
   return true;
 }
 
+// True if nothing observable depends on the value of I: every chain of users
+// ends in instructions that could be deleted. This is the case for the
+// operands of an instruction that has just been replaced, which stay in the
+// function until the final clean-up.
+static bool value_is_unused(Instruction &I) {
+  SmallPtrSet<Instruction *, 16> Seen;
+  SmallVector<Instruction *, 16> Worklist;
+  Seen.insert(&I);
+  Worklist.push_back(&I);
+  while (!Worklist.empty()) {
+    Instruction *Cur = Worklist.pop_back_val();
+    for (User *U : Cur->users()) {
+      auto *UI = dyn_cast<Instruction>(U);
+      if (!UI || UI->isTerminator() || UI->getType()->isVoidTy() ||
+          UI->mayHaveSideEffects())
+        return false;
+      if (Seen.insert(UI).second)
+        Worklist.push_back(UI);
+    }
+  }
+  return true;
+}
+
 struct debug {
   template<class T>
   debug &operator<<(const T &s) {
@@ -382,6 +405,13 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
       // before earlier producer slices burn the entire slice budget.
       for (auto It = WorkList.rbegin(); It != WorkList.rend(); ++It) {
         auto &I = **It;
+
+        // A rewrite of a user leaves its operands dead; do not spend the
+        // slice budget on values nobody reads.
+        if (value_is_unused(I)) {
+          debug() << "[online] value is unused, skipping:" << I << "\n";
+          continue;
+        }
 
         minotaur::Slice S(F, LI, DT);
         auto NewF = S.extractExpr(I);
