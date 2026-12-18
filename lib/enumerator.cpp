@@ -1849,6 +1849,7 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   unsigned FP_DOMAIN_PRUNED = 0;
   unsigned VERIFY_EXCEPTIONS = 0;
   unsigned ZERO_COST_SKIPPED = 0;
+  unsigned COST_BOUND_PRUNED = 0;
   unsigned MACHINE_COST_REJECTED = 0;
   unsigned ACCEPTED = 0;
   vector<Rewrite> ret;
@@ -2280,10 +2281,26 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   unsigned VerifiedCandidates = 0;
   const unsigned TotalQueued = Fns.size();
 
+  // The cheapest rewrite accepted so far. Only the cheapest rewrite is used,
+  // so when the approximate cost is the final cost, a candidate that costs
+  // more than this one cannot win and need not be verified.
+  optional<unsigned> BestAccepted;
+
   for (;iter != Fns.end();) {
     auto &[Tgt, Src, G, ArgConst, HaveC] = *iter;
     ++VerifiedCandidates;
     unsigned tgt_cost = get_approx_cost(Tgt);
+
+    if (config::ignore_machine_cost && BestAccepted &&
+        tgt_cost > *BestAccepted) {
+      COST_BOUND_PRUNED++;
+      if (HaveC)
+        Src->eraseFromParent();
+      Tgt->eraseFromParent();
+      iter = Fns.erase(iter);
+      continue;
+    }
+
     debug() << "[enumerator] candidate " << VerifiedCandidates
             << "/" << TotalQueued
             << ": approx_cost(tgt) = " << tgt_cost
@@ -2366,6 +2383,8 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
         debug () << "[enumerator] successfully synthesized rhs\n";
         ret.emplace_back(R, costAfter, costBefore);
         ACCEPTED++;
+        if (!BestAccepted || costAfter < *BestAccepted)
+          BestAccepted = costAfter;
       } else {
         MACHINE_COST_REJECTED++;
         debug() << "[enumerator] successfully synthesized rhs, "
@@ -2406,6 +2425,7 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
           << ", verify_exceptions=" << VERIFY_EXCEPTIONS
           << ", machine_cost_rejected=" << MACHINE_COST_REJECTED
           << ", zero_cost_skipped=" << ZERO_COST_SKIPPED
+          << ", cost_bound_pruned=" << COST_BOUND_PRUNED
           << ", accepted=" << ACCEPTED
           << ", elapsed_ms=" << DurationMs << "\n";
 
