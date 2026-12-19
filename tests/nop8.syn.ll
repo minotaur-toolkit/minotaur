@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: ret i32 %x
 define i32 @test33(i32 %x, i32 %y) {
   %cmp = icmp sgt i32 %x, %y

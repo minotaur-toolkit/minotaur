@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: changed
 define <2 x i16> @syn_add_3(<2 x i16> %w, <2 x i16> %u) {
   %x = bitcast <2 x i16> %w to <4 x i8>

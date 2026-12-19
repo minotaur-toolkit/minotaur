@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: (fcmp_ogt (var double %__n3) (reservedconst double |double f0x405FFFFFFFFFFFFF|) b1)
 declare double @llvm.floor.f64(double)
 

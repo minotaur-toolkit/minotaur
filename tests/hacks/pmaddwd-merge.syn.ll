@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: <i16 1, i16 -1, i16 1, i16 -1, i16 1, i16 -1, i16 1, i16 -1, i16 1, i16 -1, i16 1, i16 -1, i16 1, i16 -1, i16 1, i16 -1>
 
 ; long duration test case

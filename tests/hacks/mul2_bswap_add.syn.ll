@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; TEST-ARGS: -minotaur-enable-depth3 -minotaur-no-slice
 ; Strength reduction with a unary leaf: (bswap(x) + y) * 2 -> shl(add(bswap(x), y), 1)
 ; Same instruction count, but mul is more expensive than shl

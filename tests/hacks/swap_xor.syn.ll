@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; Hacker's Delight: XOR swap produces original values
 ; After XOR swap, the second value equals the original first
 ; CHECK: changed

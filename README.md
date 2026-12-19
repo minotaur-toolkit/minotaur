@@ -111,7 +111,7 @@ context. `check` runs the LLVM IR regressions, unit tests and constant-synthesis
 checks, including an offline cache round trip against a temporary Redis server.
 `ctest --test-dir build --output-on-failure` runs the unit, constant-synthesis and
 cache checks. Set `TEST_NTHREADS` at CMake configure time to limit
-test parallelism.
+test parallelism. Tests that take more than three minutes carry a `; LONG-RUNNING` line and are skipped by default; run them with `MINOTAUR_LONG_TESTS=1 ninja -C build check`.
 
 ## Use Minotaur
 

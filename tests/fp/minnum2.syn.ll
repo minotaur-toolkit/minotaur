@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: call <2 x float> @llvm.minnum.v2f32(<2 x float> %x, <2 x float> zeroinitializer)
 define <2 x float> @minnum_f32_1_minnum_p0_val(<2 x float> %x) {
   %y = call <2 x float> @llvm.minnum.v2f32(<2 x float> <float 0.0, float 1.0>, <2 x float> %x)

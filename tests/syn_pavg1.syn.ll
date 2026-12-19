@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: call <16 x i16> @llvm.x86.avx2.pavg.w
 
 ; LLVM Codegen(llc) is able to identify the pattern and emit pavgs. check

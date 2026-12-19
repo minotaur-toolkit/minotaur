@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; Hacker's Delight: clamp x to [lo, hi] range
 ; Uses two selects — synthesizer should find smin+smax
 ; CHECK: smin

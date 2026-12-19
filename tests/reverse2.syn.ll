@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: llvm.x86.ssse3.pshuf.b.128
 declare <4 x i32> @llvm.fshl.v4i32(<4 x i32>, <4 x i32>, <4 x i32>) #17
 

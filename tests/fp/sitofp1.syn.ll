@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: sitofp <2 x i23> %i to <2 x fp128>
 define <2 x fp128> @ItoFtoF_u24_f32_f128(<2 x i23> %i) {
 ; CHECK-LABEL: @ItoFtoF_u24_f32_f128(

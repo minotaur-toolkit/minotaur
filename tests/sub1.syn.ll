@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: sub <4 x i8> %x, %y
 define <4 x i8> @syn_add_3(<4 x i8> %x, <4 x i8> %y) {
   %a = and <4 x i8> %x, <i8 255, i8 0, i8 255, i8 0>

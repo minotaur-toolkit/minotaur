@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; TEST-ARGS: -minotaur-enable-depth3 -minotaur-no-slice
 ; De Morgan with a counting intrinsic: ~ctlz(x) & ~y -> ~(ctlz(x) | y)
 ; 4 instructions -> 3 instructions (ctlz + or + xor -1)

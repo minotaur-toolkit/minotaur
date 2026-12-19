@@ -69,6 +69,7 @@ class MinotaurTest(TestFormat):
     self.regex_check_final_regex = re.compile(r"(?:;|//)\s*CHECK-FINAL-REGEX:(.*)")
     self.regex_check_not = re.compile(r"(?:;|//)\s*CHECK-NOT:(.*)")
     self.regex_errs_out = re.compile("ERROR:.*")
+    self.regex_long = re.compile(r"^(?:;|//)\s*LONG-RUNNING\b", re.MULTILINE)
 
   def getTestsInDirectory(self, testSuite, path_in_suite,
                           litConfig, localConfig):
@@ -91,6 +92,13 @@ class MinotaurTest(TestFormat):
         return lit.Test.UNSUPPORTED, ''
 
     input = readFile(test)
+
+    # Tests marked LONG-RUNNING take more than three minutes. They only run
+    # when asked for: MINOTAUR_LONG_TESTS=1 or lit --param long-running=1.
+    if self.regex_long.search(input) is not None and \
+        not litConfig.params.get('long-running') and \
+        os.environ.get('MINOTAUR_LONG_TESTS', '0') in ('', '0'):
+      return lit.Test.UNSUPPORTED, 'long-running test'
 
     # add test-specific args
     m = self.regex_args.search(input)

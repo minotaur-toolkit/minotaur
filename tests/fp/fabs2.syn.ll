@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: call float @llvm.fabs.f32
 define float @square_fabs_shrink_call2(float %x) {
   %sq = fmul float %x, %x

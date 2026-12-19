@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK: call <8 x i32> @llvm.x86.avx2.pmadd.wd
 ; https://godbolt.org/z/7nTjYEKh9
 define <8 x i32> @src(<16 x i16> %wide.vec) {

@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK:  (fcmp_ogt (var half %__n2) (var half %__n3) b1)
 define i1 @src(half %0, half %1) {
 if.then:

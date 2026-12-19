@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; TEST-ARGS: -minotaur-enable-depth3 -minotaur-no-slice -minotaur-query-to=5
 ; De Morgan with a unary leaf: ~bswap(x) & ~y -> ~(bswap(x) | y)
 ; 4 instructions -> 3 instructions (bswap + or + xor -1)

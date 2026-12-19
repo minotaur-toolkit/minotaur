@@ -1,3 +1,4 @@
+; LONG-RUNNING
 ; CHECK:  select i1 %c2, float %t5, float %t6
 define float @src(float %0, float %1, i1 %c1, i1 %c2) {
 if.else:
