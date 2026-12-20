@@ -55,11 +55,15 @@ int main(int argc, char **argv) {
   llvm::EnableDebugBuffering = true;
   llvm::LLVMContext Context;
 
+  // the slicer reports what it does on the debug stream
   config::debug_slicer = true;
+  config::set_debug(llvm::outs());
 
   llvm::cl::ParseCommandLineOptions(argc, argv, "Minotaur Program Slicer\n");
 
   auto M = openInputFile(Context, opt_file);
+  if (!M)
+    return 1;
 
   for (auto &F : *M) {
     if (F.isDeclaration())
