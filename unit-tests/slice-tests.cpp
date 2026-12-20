@@ -247,7 +247,7 @@ TEST(SliceTest, RootBlockMayEndInAnyTerminator) {
     })", "r").Sliced);
 }
 
-// ---- The shape of a slice: region, prefix, real and ghost inputs ----
+// ---- The shape of a slice: links of the dominator chain, inputs ----
 
 unsigned count(const std::string &Text, const char *Needle) {
   unsigned N = 0;
@@ -357,9 +357,9 @@ TEST(SliceTest, ConditionOfOneArmIsAGhostInput) {
     << R.Text;
 }
 
-TEST(SliceTest, InstructionAboveALoopGoesToThePrefix) {
+TEST(SliceTest, InstructionAboveALoopIsStraightLineCode) {
   // %t is computed once, before the loop; the root runs in every iteration.
-  // The loop cannot be part of a region, so %t is copied as straight-line
+  // Its block dominates the root, so %t is copied as straight-line
   // code in front of it.
   auto R = slice(R"(
     declare i1 @g()
@@ -384,7 +384,7 @@ TEST(SliceTest, InstructionAboveALoopGoesToThePrefix) {
   EXPECT_EQ(count(R.Text, "br "), 0u) << R.Text;
 }
 
-TEST(SliceTest, RegionKeepsTheBranchesAboveTheRoot) {
+TEST(SliceTest, ALinkThatCanBeLeftIsKeptAsAGuard) {
   // The root only runs when %x is not zero, and the slice says so.
   auto R = slice(R"(
     define i32 @f(i32 %x, i32 %y) {
@@ -422,7 +422,7 @@ const char *GuardedLoop = R"(
     ret i32 0
   })";
 
-TEST(SliceTest, GuardsAboveTheRegionAreKept) {
+TEST(SliceTest, GuardsFarAboveTheRootAreKept) {
   // The loop is only entered when %n is positive and %x is not zero. No
   // operand of the root comes from up there, but the slice says so anyway.
   auto R = slice(GuardedLoop, "r");
@@ -449,7 +449,7 @@ TEST(SliceTest, NumberOfGuardsIsLimited) {
   EXPECT_EQ(count(None.Text, "br "), 0u) << None.Text;
 }
 
-TEST(SliceTest, ABlockWithTwoWaysInHasNoGuard) {
+TEST(SliceTest, ALinkThatCannotBeLeftIsNoGuard) {
   // %join is reached whichever way the branch goes.
   auto R = slice(R"(
     define i32 @f(i32 %x, i32 %y, i1 %c) {
@@ -479,7 +479,7 @@ TEST(SliceTest, ASwitchCanBeAGuard) {
     })", "r");
   ASSERT_TRUE(R.Sliced);
   EXPECT_EQ(count(R.Text, "switch i32"), 1u) << R.Text;
-  EXPECT_EQ(count(R.Text, "label %bb0"), 2u) << R.Text;
+  EXPECT_EQ(count(R.Text, "label %bb1"), 2u) << R.Text;
   EXPECT_EQ(count(R.Text, "label %sink"), 1u) << R.Text;
 }
 
@@ -492,32 +492,66 @@ TEST(SliceTest, ConditionsCountAgainstTheDepthLimit) {
   EXPECT_EQ(count(R.Text, "icmp"), 0u) << R.Text;
 }
 
-TEST(SliceTest, RegionIsLimitedInSize) {
+TEST(SliceTest, SliceIsLimitedInSize) {
   const char *IR = R"(
-    define i32 @f(i32 %x, i1 %c) {
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
     entry:
-      %t = mul i32 %x, 3
       br i1 %c, label %a, label %b
     a:
+      %p = add i32 %x, 1
       br label %join
     b:
       br label %join
     join:
-      %r = add i32 %t, 1
+      %m = phi i32 [ %p, %a ], [ %y, %b ]
+      %r = mul i32 %m, 3
       ret i32 %r
     })";
   auto Whole = slice(IR, "r");
   ASSERT_TRUE(Whole.Sliced);
-  EXPECT_EQ(count(Whole.Text, "br i1"), 1u) << Whole.Text;
+  EXPECT_EQ(count(Whole.Text, "= phi i32"), 1u) << Whole.Text;
 
-  // without room for the diamond, %t moves to the prefix
+  // without room for the link above %join, the phi is an input
   unsigned Saved = config::slicer_max_blocks;
-  config::slicer_max_blocks = 2;
+  config::slicer_max_blocks = 3;
   auto Small = slice(IR, "r");
   config::slicer_max_blocks = Saved;
   ASSERT_TRUE(Small.Sliced);
-  EXPECT_EQ(count(Small.Text, "mul i32"), 1u) << Small.Text;
+  EXPECT_EQ(signature(Small), "define i32 @cut(i32 %in0) {") << Small.Text;
   EXPECT_EQ(count(Small.Text, "br "), 0u) << Small.Text;
+}
+
+TEST(SliceTest, DiamondAboveALoopIsCopiedForItsPhi) {
+  // The link with the diamond is copied although the link below it, into
+  // the loop, is not: what a link computes stays the same until the root
+  // runs.
+  auto R = slice(R"(
+    declare i1 @g()
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    a:
+      %p = add i32 %x, 1
+      br label %join
+    b:
+      %q = shl i32 %y, 2
+      br label %join
+    join:
+      %m = phi i32 [ %p, %a ], [ %q, %b ]
+      br label %loop
+    loop:
+      %i = phi i32 [ 0, %join ], [ %next, %loop ]
+      %next = add i32 %i, %m
+      %r = xor i32 %next, %m
+      %d = call i1 @g()
+      br i1 %d, label %loop, label %exit
+    exit:
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "= phi i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "br i1"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "minotaur-ghost"), 0u) << R.Text;
 }
 
 TEST(SliceTest, CopiesSwitches) {
@@ -564,7 +598,7 @@ TEST(SliceTest, DropsTheEdgeFromAnUnreachableBlock) {
 
 TEST(SliceTest, PhiOnACycleIsNotCopied) {
   // %one and %two form a cycle with two entries, which is not a loop with
-  // a header. A phi in it would need the cycle inside the region.
+  // a header. A phi in it would need a link that contains the cycle.
   const char *IR = R"(
     declare i1 @c()
     define i64 @f(i64 %i) {
@@ -786,6 +820,36 @@ TEST(SliceTest, EdgesOfAPhiAreListedInTheOrderOfTheirBlocks) {
     join:
       %r = phi i32 [ %y, %b ], [ %x, %a ]
       ret i32 %r
+    })");
+}
+
+TEST(SliceTest, BlockOrderOfTheFunctionDoesNotChangeTheSlice) {
+  expectSameSlice(R"(
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    a:
+      %p = add i32 %x, 1
+      br label %join
+    b:
+      %q = shl i32 %y, 2
+      br label %join
+    join:
+      %r = phi i32 [ %p, %a ], [ %q, %b ]
+      ret i32 %r
+    })", R"(
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    join:
+      %r = phi i32 [ %q, %b ], [ %p, %a ]
+      ret i32 %r
+    b:
+      %q = shl i32 %y, 2
+      br label %join
+    a:
+      %p = add i32 %x, 1
+      br label %join
     })");
 }
 

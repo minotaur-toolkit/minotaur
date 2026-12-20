@@ -1,5 +1,5 @@
-; The root only runs when %x is not zero. The region keeps the branch above
-; it, so the slice says the same: the other way leads nowhere.
+; The root only runs when %x is not zero. The link above its block can be
+; left, so the slice keeps its branch: the other way leads nowhere.
 ; CHECK: %icmp1 = icmp eq i32 %in1, 0
 ; CHECK: br i1 %icmp1, label %sink, label %bb1
 ; CHECK: %udiv2 = udiv i32 %mul0, %in1

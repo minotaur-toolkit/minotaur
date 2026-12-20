@@ -1,7 +1,8 @@
 ; %t and %u are computed once, before the loop, and the root runs in every
-; iteration. A loop cannot be inside a region, so they are copied as
-; straight-line code in front of it. The phi of the loop header is an input.
-; CHECK: region of 1 block(s) from loop, 4 instruction(s), 2 in the prefix
+; iteration. Their blocks dominate the root, so they are copied as
+; straight-line code; the link into the loop cannot be left and is skipped.
+; The phi of the loop header is an input.
+; CHECK: 4 instruction(s) in 1 block(s)
 ; CHECK: define i32 @cut(i32 %in0, i32 %in1, i32 %in2) {
 ; CHECK: %mul0 = mul i32 %in0, 3
 ; CHECK: %add1 = add i32 %mul0, %in1

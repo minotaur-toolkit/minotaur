@@ -1,6 +1,7 @@
 ; The phi of a loop header takes one of its values from the previous
-; iteration. The edges into it cannot both be copied, so it has no slice.
-; CHECK: region from entry has a cycle
+; iteration, over an edge that comes from behind its block. The link above
+; the block does not replay that edge, so the phi has no slice.
+; CHECK: cannot be copied
 ; CHECK: the root cannot be copied, skipping
 ; CHECK-NOT: define
 

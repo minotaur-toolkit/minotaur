@@ -1,7 +1,7 @@
-; The root is behind a loop and uses values of its last iteration. The region
-; starts at the loop's block and keeps its exit branch: the root runs only
-; when the loop is left.
-; CHECK: region of 2 block(s) from inner, 5 instruction(s), 1 in the prefix
+; The root is behind a loop and uses values of its last iteration. The link
+; between the loop and the root can be left, back into the loop, so it is
+; copied as a guard: the root runs only when the loop is left.
+; CHECK: 5 instruction(s) in 2 block(s)
 ; CHECK: %mul0 = mul i32 %in0, 5
 ; CHECK: %icmp3 = icmp ult i32 %add2, %in3
 ; CHECK: br i1 %icmp3, label %sink, label %bb1

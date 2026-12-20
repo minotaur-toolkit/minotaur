@@ -1,10 +1,10 @@
-; A phi that reads another phi: both diamonds and both conditions are in the
-; slice.
-; CHECK: region of 7 block(s) from entry
+; A phi that reads another phi. The inner diamond lies inside the link that
+; the outer phi needs, so one link holds both, with both conditions.
+; CHECK: 6 instruction(s) in 7 block(s)
 ; CHECK: %icmp0 = icmp slt i32 %in0, %in1
 ; CHECK: %icmp1 = icmp eq i32 %in2, 0
-; CHECK: %phi3 = phi i32 [ %add2, %bb2 ], [ %in1, %bb3 ]
-; CHECK: %phi5 = phi i32 [ %phi3, %bb4 ], [ %mul4, %bb5 ]
+; CHECK: %phi4 = phi i32 [ %add3, %bb3 ], [ %in1, %bb4 ]
+; CHECK: %phi5 = phi i32 [ %mul2, %bb2 ], [ %phi4, %bb5 ]
 ; CHECK-NOT: sink
 
 define i32 @f(i32 %x, i32 %y, i32 %z) {

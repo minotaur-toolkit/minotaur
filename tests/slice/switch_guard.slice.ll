@@ -1,7 +1,7 @@
 ; A switch can be a guard: the root's block is reached for two of its cases.
 ; CHECK: switch i32 %in0, label %sink [
-; CHECK: i32 3, label %bb0
-; CHECK: i32 5, label %bb0
+; CHECK: i32 3, label %bb1
+; CHECK: i32 5, label %bb1
 ; CHECK: %mul0 = mul i32 %in0, %in1
 
 define i32 @f(i32 %x, i32 %y) {

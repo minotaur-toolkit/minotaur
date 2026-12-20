@@ -14,6 +14,9 @@
 
 namespace minotaur {
 
+// Cuts the computation of one value out of a function, as a function of
+// its own that a rewrite can be searched for. lib/slice.cpp describes what
+// a slice contains and why replacing the value by it is sound.
 class Slice {
   llvm::Function &f;
   llvm::DominatorTree &DT;

@@ -1,6 +1,6 @@
-; %join is reached whichever way the branch goes, so the branch says nothing
-; about when the root runs.
-; CHECK: 0 guard(s)
+; %join is reached whichever way the branch goes. The link above it cannot be
+; left and holds no value, so it is skipped.
+; CHECK: 1 instruction(s) in 1 block(s)
 ; CHECK: %add0 = add i32 %in0, %in1
 ; CHECK-NOT: br
 

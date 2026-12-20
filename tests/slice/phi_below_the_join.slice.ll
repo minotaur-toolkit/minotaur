@@ -1,6 +1,6 @@
-; The phi is not in the root's block. It is copied all the same, because
-; every edge into its block is inside the region.
-; CHECK: region of 5 block(s) from entry
+; The phi is not in the root's block. The link above its block is copied for
+; it; the link between the phi and the root has one way through and is
+; skipped, so the root follows as straight-line code.
 ; CHECK: %phi2 = phi i32 [ %add0, %bb1 ], [ %shl1, %bb2 ]
 ; CHECK: %xor3 = xor i32 %phi2, %in1
 ; CHECK-NOT: minotaur-ghost

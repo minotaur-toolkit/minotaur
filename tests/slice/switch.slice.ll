@@ -1,6 +1,6 @@
 ; A switch is copied like a branch. Two of its cases go to the block of the
-; phi, which keeps one entry for each; the case that leaves the region goes
-; to the sink.
+; phi, which keeps one entry for each; the case that leaves the link goes to
+; the sink.
 ; CHECK: switch i32 %in0, label %bb1 [
 ; CHECK: i32 2, label %sink
 ; CHECK: %phi1 = phi i32 [ %in1, %entry ], [ %in1, %entry ], [ %add0, %bb1 ]

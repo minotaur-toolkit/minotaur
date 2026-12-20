@@ -1,7 +1,7 @@
-; A diamond in a loop body. The region is the body of one iteration; what
-; comes from outside the loop is in the prefix, and the header phi is an
-; input.
-; CHECK: region of 3 block(s) from loop, 5 instruction(s), 1 in the prefix
+; A diamond in a loop body. The link above %latch is one iteration's way
+; through the body. What comes from outside the loop is straight-line code,
+; and the phi of the loop header is an input.
+; CHECK: 5 instruction(s) in 3 block(s)
 ; CHECK: %mul0 = mul i32 %in0, 3
 ; CHECK: %icmp2 = icmp eq i32 %and1, 0
 ; CHECK: %phi4 = phi i32 [ %in2, %entry ], [ %add3, %bb1 ]

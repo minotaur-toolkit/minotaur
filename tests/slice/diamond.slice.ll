@@ -1,6 +1,6 @@
-; A phi is copied together with the two paths into it. The region starts at
-; the block that decides between them, so the slice has one way in and the
-; copied compare picks the path.
+; A phi is copied together with the link above its block: the two ways into
+; it, from the block that decides between them. The slice has one way in and
+; the copied compare picks the way.
 ; CHECK: define i32 @cut(i32 %in0, i32 %in1) {
 ; CHECK: %icmp0 = icmp sgt i32 %in0, 7
 ; CHECK: br i1 %icmp0, label %bb1, label %bb2

@@ -1,6 +1,7 @@
 ; %one and %two form a cycle with two ways in. The root reads a value from
-; each of them, so its region would contain the cycle.
-; CHECK: region from entry has a cycle
+; each of them, so it needs the link above its block, and that link contains
+; the cycle.
+; CHECK: the link above end has a cycle
 ; CHECK: the root cannot be copied, skipping
 ; CHECK-NOT: define
 
