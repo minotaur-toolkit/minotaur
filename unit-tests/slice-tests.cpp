@@ -558,6 +558,22 @@ TEST(SliceTest, FreezeIsCopiedOnlyIfNobodyElseSeesIt) {
     })", "r").Text, "= freeze"), 1u);
 }
 
+TEST(SliceTest, HasNoParameterThatNothingReads) {
+  // %y is only read by the freeze, which stays outside the slice.
+  auto R = slice(R"(
+    declare void @use(i32)
+    define i32 @f(i32 %x) {
+      %y = add i32 %x, 1
+      %fr = freeze i32 %y
+      call void @use(i32 %fr)
+      %r = and i32 %fr, 1
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(signature(R), "define i32 @cut(i32 %in0) {") << R.Text;
+  EXPECT_EQ(count(R.Text, "add i32"), 0u) << R.Text;
+}
+
 TEST(SliceTest, KeepsTheDenormalEnvironment) {
   auto R = slice(R"(
     define float @f(float %x) denormal_fpenv(preservesign) {

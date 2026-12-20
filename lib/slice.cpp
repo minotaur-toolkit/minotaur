@@ -35,7 +35,6 @@
 
 #include "config.h"
 #include "slice.h"
-#include "utils.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -396,6 +395,32 @@ Slice::extractExpr(Value &v) {
     }
   }
 
+  // Keep only what the root and the branches of the region read. An
+  // instruction can lose its last reader when a freeze stays outside or when
+  // an edge into a phi is not part of the region; a leftover would give the
+  // slice a parameter that nothing uses.
+  {
+    SmallPtrSet<Instruction*, 32> needed;
+    SmallVector<Instruction*, 32> stack;
+    auto need = [&](Value *value) {
+      auto *i = dyn_cast_or_null<Instruction>(value);
+      if (i && copied.count(i) && needed.insert(i).second)
+        stack.push_back(i);
+    };
+    need(root);
+    for (BasicBlock *bb : region.blocks)
+      if (bb != rootbb)
+        need(getCondition(bb->getTerminator()));
+    while (!stack.empty()) {
+      Instruction *i = stack.pop_back_val();
+      auto *phi = dyn_cast<PHINode>(i);
+      for (unsigned idx = 0; idx < i->getNumOperands(); ++idx)
+        if (!phi || region.blocks.count(phi->getIncomingBlock(idx)))
+          need(i->getOperand(idx));
+    }
+    copied = std::move(needed);
+  }
+
   // Step 2: lay the slice out. Everything from here on follows the order of
   // the function, never the order of addresses, so the same code always
   // gives the same slice.
@@ -578,8 +603,6 @@ Slice::extractExpr(Value &v) {
         op.set(F->getArg(input->second));
     }
   }
-
-  eliminate_dead_code(*F);
 
   // The construction keeps every definition above its uses, and gives every
   // value a name of its own. Check both anyway: a malformed slice must never

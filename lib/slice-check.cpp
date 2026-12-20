@@ -208,6 +208,8 @@ class Checker {
       return violation(root, s, "the slice is not valid IR");
 
     for (Argument &arg : s.cut->args()) {
+      if (arg.use_empty())
+        return violation(root, s, "a parameter that nothing reads");
       Value *orig = mapping.lookup(&arg);
       if (!orig)
         return violation(root, s, "a parameter stands for no value");
@@ -230,6 +232,8 @@ class Checker {
 
     DominatorTree cut_dt(*s.cut);
     for (Instruction &i : instructions(*s.cut)) {
+      if (&i != cut_root && !i.isTerminator() && i.use_empty())
+        return violation(root, s, "an instruction that nothing reads");
       if (&i == cut_root || i.isTerminator() || !cut_dt.dominates(&i, cut_root))
         continue;
       auto *orig = dyn_cast_or_null<Instruction>(mapping.lookup(&i));
