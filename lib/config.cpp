@@ -28,6 +28,7 @@ bool enable_depth3 = false;
 unsigned slice_to = 900;
 unsigned slicer_max_depth = 5;
 unsigned slicer_max_blocks = 20;
+unsigned slicer_max_guards = 4;
 
 
 llvm::raw_ostream &dbg() {

@@ -403,6 +403,86 @@ TEST(SliceTest, RegionKeepsTheBranchesAboveTheRoot) {
   EXPECT_EQ(count(R.Text, "label %sink"), 1u) << R.Text;
 }
 
+const char *GuardedLoop = R"(
+  declare i1 @g()
+  define i32 @f(i32 %x, i32 %y, i32 %n) {
+  entry:
+    %pos = icmp sgt i32 %n, 0
+    br i1 %pos, label %check, label %out
+  check:
+    %nz = icmp ne i32 %x, 0
+    br i1 %nz, label %loop, label %out
+  loop:
+    %i = phi i32 [ 0, %check ], [ %next, %loop ]
+    %r = udiv i32 %y, %x
+    %next = add i32 %i, 1
+    %c = icmp slt i32 %next, %n
+    br i1 %c, label %loop, label %out
+  out:
+    ret i32 0
+  })";
+
+TEST(SliceTest, GuardsAboveTheRegionAreKept) {
+  // The loop is only entered when %n is positive and %x is not zero. No
+  // operand of the root comes from up there, but the slice says so anyway.
+  auto R = slice(GuardedLoop, "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "icmp sgt i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "icmp ne i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "label %sink"), 2u) << R.Text;
+  // the loop's own branch comes after the root and says nothing about it
+  EXPECT_EQ(count(R.Text, "icmp slt i32"), 0u) << R.Text;
+}
+
+TEST(SliceTest, NumberOfGuardsIsLimited) {
+  unsigned Saved = config::slicer_max_guards;
+  config::slicer_max_guards = 1;
+  auto One = slice(GuardedLoop, "r");
+  config::slicer_max_guards = 0;
+  auto None = slice(GuardedLoop, "r");
+  config::slicer_max_guards = Saved;
+  ASSERT_TRUE(One.Sliced);
+  ASSERT_TRUE(None.Sliced);
+  // the nearest guard is the one that is kept
+  EXPECT_EQ(count(One.Text, "icmp ne i32"), 1u) << One.Text;
+  EXPECT_EQ(count(One.Text, "icmp sgt i32"), 0u) << One.Text;
+  EXPECT_EQ(count(None.Text, "br "), 0u) << None.Text;
+}
+
+TEST(SliceTest, ABlockWithTwoWaysInHasNoGuard) {
+  // %join is reached whichever way the branch goes.
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %join
+    a:
+      br label %join
+    join:
+      %r = add i32 %x, %y
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "br "), 0u) << R.Text;
+}
+
+TEST(SliceTest, ASwitchCanBeAGuard) {
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      switch i32 %x, label %out [ i32 3, label %body
+                                  i32 5, label %body ]
+    body:
+      %r = mul i32 %x, %y
+      ret i32 %r
+    out:
+      ret i32 0
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "switch i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "label %bb0"), 2u) << R.Text;
+  EXPECT_EQ(count(R.Text, "label %sink"), 1u) << R.Text;
+}
+
 TEST(SliceTest, ConditionsCountAgainstTheDepthLimit) {
   unsigned Saved = config::slicer_max_depth;
   config::slicer_max_depth = 1;

@@ -26,6 +26,11 @@
 //    straight-line code in front of the region (the prefix): its value was
 //    settled before the region was entered.
 //
+// The root may also only run under conditions that are decided above the
+// region: a branch that had to go one way for execution to get into it. A
+// slice starts with these guards, and leaves through them for inputs with
+// which the root would not have run.
+//
 // Values that the slice reads but does not copy become its parameters. A
 // real input dominates the root; a rewrite may use it. A ghost input is
 // fixed by the execution, but does not exist where the root is: a value of
@@ -138,8 +143,8 @@ static string nameAfter(Instruction *i) {
     name = base.str();
     replace(name.begin(), name.end(), '.', '_');
   }
-  if (name == "in" || name == "ghost" || name == "bb" || name == "entry" ||
-      name == "sink")
+  if (name == "in" || name == "ghost" || name == "bb" || name == "guard" ||
+      name == "entry" || name == "sink")
     name += "_";
   if (isdigit(static_cast<unsigned char>(name.back())))
     name += "_";
@@ -353,13 +358,49 @@ Slice::extractExpr(Value &v) {
     return nullopt;
   }
 
-  // The branches of the region decide which path reaches the root, so their
-  // conditions are harvested like operands of the root. The region is final
-  // at this point: a condition is not worth more blocks.
-  for (auto &bb : f) {
-    if (&bb == rootbb || !region.blocks.count(&bb))
-      continue;
-    Value *cond = getCondition(bb.getTerminator());
+  // Guards: the branches above the region that execution must have taken
+  // one way to get into it. Walking up the dominator tree, a block guards
+  // the one below it if every way into that block comes from the guard (or
+  // from the block itself, around a loop) and the guard can also go
+  // elsewhere. What the guard branched on still has the same value when the
+  // root runs, because the guard is not passed again on the way.
+  struct Guard {
+    BasicBlock *block;
+    BasicBlock *taken;
+  };
+  vector<Guard> guards;
+  for (BasicBlock *below = region.start;
+       guards.size() < config::slicer_max_guards;) {
+    auto *idom = DT.getNode(below)->getIDom();
+    if (!idom)
+      break;
+    BasicBlock *above = idom->getBlock();
+    bool only_way_in = all_of(predecessors(below), [&](BasicBlock *pred) {
+      return pred == above || !DT.isReachableFromEntry(pred) ||
+             DT.dominates(below, pred);
+    });
+    bool can_go_elsewhere = any_of(successors(above), [&](BasicBlock *succ) {
+      return succ != below;
+    });
+    if (only_way_in && can_go_elsewhere && hasCopyableTerminator(above))
+      guards.push_back({above, below});
+    below = above;
+  }
+  // outermost first, the order they are passed in
+  reverse(guards.begin(), guards.end());
+
+  // The branches of the region decide which path reaches the root, and the
+  // guards say when the region is entered at all, so their conditions are
+  // harvested like operands of the root. The region is final at this point:
+  // a condition is not worth more blocks.
+  vector<BasicBlock*> branching;
+  for (Guard &guard : guards)
+    branching.push_back(guard.block);
+  for (auto &bb : f)
+    if (&bb != rootbb && region.blocks.count(&bb))
+      branching.push_back(&bb);
+  for (BasicBlock *bb : branching) {
+    Value *cond = getCondition(bb->getTerminator());
     if (auto *cond_i = dyn_cast_or_null<Instruction>(cond))
       worklist.push({cond_i, 1, false});
   }
@@ -395,7 +436,7 @@ Slice::extractExpr(Value &v) {
     }
   }
 
-  // Keep only what the root and the branches of the region read. An
+  // Keep only what the root, the branches and the guards read. An
   // instruction can lose its last reader when a freeze stays outside or when
   // an edge into a phi is not part of the region; a leftover would give the
   // slice a parameter that nothing uses.
@@ -408,9 +449,8 @@ Slice::extractExpr(Value &v) {
         stack.push_back(i);
     };
     need(root);
-    for (BasicBlock *bb : region.blocks)
-      if (bb != rootbb)
-        need(getCondition(bb->getTerminator()));
+    for (BasicBlock *bb : branching)
+      need(getCondition(bb->getTerminator()));
     while (!stack.empty()) {
       Instruction *i = stack.pop_back_val();
       auto *phi = dyn_cast<PHINode>(i);
@@ -446,7 +486,8 @@ Slice::extractExpr(Value &v) {
 
   debug() << "[slicer] region of " << blocks.size() << " block(s) from "
           << region.start->getName() << ", " << copied.size()
-          << " instruction(s), " << prefix.size() << " in the prefix\n";
+          << " instruction(s), " << prefix.size() << " in the prefix, "
+          << guards.size() << " guard(s)\n";
 
   // Step 3: copy.
   LLVMContext &ctx = f.getContext();
@@ -500,8 +541,28 @@ Slice::extractExpr(Value &v) {
     }
   };
 
+  // The guards are a chain of blocks in front of the region: each one takes
+  // the branch of its guard, towards the region or out of the slice. The
+  // prefix goes into the first block of the slice.
+  vector<BasicBlock*> guard_blocks;
+  for (size_t idx = 0; idx < guards.size(); ++idx)
+    guard_blocks.push_back(BasicBlock::Create(ctx));
+  BasicBlock *entry = guards.empty() ? newBlock(region.start)
+                                     : guard_blocks[0];
+
   for (Instruction *i : prefix)
-    copyValue(i, newBlock(region.start));
+    copyValue(i, entry);
+
+  for (size_t idx = 0; idx < guards.size(); ++idx) {
+    BasicBlock *next = idx + 1 < guards.size() ? guard_blocks[idx + 1]
+                                               : newBlock(region.start);
+    Instruction *term = copy(guards[idx].block->getTerminator(),
+                             guard_blocks[idx]);
+    term->dropUnknownNonDebugMetadata();
+    for (unsigned succ = 0; succ < term->getNumSuccessors(); ++succ)
+      term->setSuccessor(succ, term->getSuccessor(succ) == guards[idx].taken
+                                 ? next : getSink());
+  }
 
   for (BasicBlock *bb : blocks) {
     BasicBlock *nb = newBlock(bb);
@@ -608,6 +669,8 @@ Slice::extractExpr(Value &v) {
   if (f.hasFnAttribute(Attribute::DenormalFPEnv))
     F->addFnAttr(f.getFnAttribute(Attribute::DenormalFPEnv));
 
+  for (BasicBlock *guard : guard_blocks)
+    guard->insertInto(F);
   for (BasicBlock *bb : blocks)
     newBlock(bb)->insertInto(F);
   if (sink)
@@ -645,8 +708,10 @@ Slice::extractExpr(Value &v) {
     }
   }
 
-  setName(newBlock(blocks[0]), "entry");
-  for (unsigned idx = 1; idx < blocks.size(); ++idx)
+  setName(entry, "entry");
+  for (unsigned idx = 1; idx < guard_blocks.size(); ++idx)
+    setName(guard_blocks[idx], "guard" + to_string(idx));
+  for (unsigned idx = guards.empty() ? 1 : 0; idx < blocks.size(); ++idx)
     setName(newBlock(blocks[idx]), "bb" + to_string(idx));
 
   for (Instruction *c : clones) {

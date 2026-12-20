@@ -1,10 +1,11 @@
 ; The region starts at %mid. The compare that its branch tests is above it,
-; so it goes to the prefix; the branch of %entry is not part of the slice.
-; CHECK: region of 4 block(s) from mid, 4 instruction(s), 1 in the prefix
+; so it goes to the prefix. The branch of %entry is not part of the region,
+; but %mid is only reached one way through it, so it is kept as a guard.
+; CHECK: region of 4 block(s) from mid, 4 instruction(s), 1 in the prefix, 1 guard(s)
+; CHECK: define i32 @cut(i32 %in0, i1 %in1, i32 %in2) {
 ; CHECK: %icmp0 = icmp sgt i32 %in0, 7
+; CHECK: br i1 %in1, label %bb0, label %sink
 ; CHECK: br i1 %icmp0, label %bb1, label %bb2
-; CHECK-NOT: sink
-; CHECK-NOT: cut(i1
 
 define i32 @f(i32 %x, i32 %y, i1 %e) {
 entry:
