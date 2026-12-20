@@ -9,6 +9,7 @@
 #include "cost.h"
 #include "interp.h"
 #include "rewrite-ordering.h"
+#include "slice.h"
 #include "utils.h"
 #include "type.h"
 
@@ -136,7 +137,8 @@ void Enumerator::findInputs(llvm::Function &F,
                             llvm::Instruction *root,
                             llvm::DominatorTree &DT) {
   for (auto &A : F.args()) {
-    if (A.use_empty())
+    // a ghost input has no value where the rewrite is placed
+    if (A.use_empty() || Slice::isGhostInput(A))
       continue;
     auto T = make_unique<Var>(&A);
     values.emplace_back(T.get());

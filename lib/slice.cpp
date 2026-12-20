@@ -1,11 +1,46 @@
 // Copyright (c) 2020-present, author: Zhengyang Liu (liuz@cs.utah.edu).
 // Distributed under the MIT license that can be found in the LICENSE file.
+
+// The slicer cuts the computation of one value, the root, out of a function.
+//
+// The contract. Replacing the root by a call to the slice must be a
+// refinement of the function. A rewrite that refines the slice then refines
+// the function, because refinement carries through the code around it.
+//
+// With control flow, the root depends on the path that was taken, so a slice
+// copies blocks and branches and a run of it replays the end of the real
+// execution. Three things make that replay faithful:
+//
+//  * The copied blocks form a region with one way in. The region starts at a
+//    block that dominates the root and holds every block that the start
+//    dominates and that can reach the root without passing the start again.
+//    Every edge into a block of the region other than the start comes from
+//    the region and is copied, so the replay is exactly the execution since
+//    the last visit of the start block.
+//
+//  * The region is acyclic. Each of its blocks then runs at most once in the
+//    replayed stretch, and every value has one meaning throughout it.
+//
+//  * A copied instruction is a fixed function of its operands. An instruction
+//    that dominates the start block is copied without its block, as
+//    straight-line code in front of the region (the prefix): its value was
+//    settled before the region was entered.
+//
+// Values that the slice reads but does not copy become its parameters. A
+// real input dominates the root; a rewrite may use it. A ghost input is
+// fixed by the execution, but does not exist where the root is: a value of
+// one arm of a diamond, or a branch condition computed there. The slice
+// reads it, a rewrite must not. A rewrite has to refine the slice for every
+// value of the ghost inputs, so it is right for the true ones.
+
 #include "config.h"
 #include "slice.h"
 #include "utils.h"
 
-#include "llvm/ADT/SCCIterator.h"
-#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constant.h"
@@ -13,22 +48,18 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
-#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Casting.h"
-#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 
-#include <functional>
-#include <map>
+#include <algorithm>
 #include <optional>
 #include <queue>
-#include <set>
+#include <string>
+#include <vector>
 
 using namespace llvm;
 using namespace std;
@@ -49,583 +80,481 @@ static bool isSupportedTy(llvm::Type *ty) {
   return ty->isIntegerTy() || ty->isIEEELikeFPTy();
 }
 
-// Find all basic blocks on any CFG path from `current` back
-// to `target` (walking predecessors), restricted to blocks
-// dominated by `target`. Uses BFS instead of backtracking DFS
-// to avoid exponential blowup on high-branching CFGs.
-static bool walk(BasicBlock *current, BasicBlock *target,
-                 set<BasicBlock*> &blocks,
-                 DominatorTree &DT) {
-  constexpr unsigned MaxBlocks = 20;
-  set<BasicBlock*> visited = { current };
-  queue<BasicBlock*> worklist;
-  worklist.push(current);
+// A constant that only makes sense inside the original module.
+static bool isBoundToModule(Value *v) {
+  auto *c = dyn_cast<Constant>(v);
+  return c && (isa<GlobalValue>(c) || isa<ConstantExpr>(c) ||
+               c->containsConstantExpression());
+}
 
+// True if `i` can be copied: its value must be a fixed function of operands
+// that a slice can hold.
+static bool isCopyable(Instruction *i, DominatorTree &DT) {
+  if (!DT.isReachableFromEntry(i->getParent()))
+    return false;
+
+  if (i->isTerminator() || !isSupportedTy(i->getType()))
+    return false;
+
+  if (i->mayReadOrWriteMemory() || i->mayThrow()) {
+    debug() << "[slicer] not a function of its operands:" << *i << "\n";
+    return false;
+  }
+
+  iterator_range<Use*> ops = i->operands();
+  if (auto *call = dyn_cast<CallBase>(i)) {
+    auto *callee = isa<CallInst>(call) ? call->getCalledFunction() : nullptr;
+    if (!callee || !callee->isIntrinsic()) {
+      debug() << "[slicer] not a call to an intrinsic:" << *i << "\n";
+      return false;
+    }
+    // bundle operands (e.g. a convergence token) are not arguments
+    if (call->hasOperandBundles()) {
+      debug() << "[slicer] call with operand bundles\n";
+      return false;
+    }
+    ops = call->args();
+  }
+
+  for (auto &op : ops) {
+    if (isBoundToModule(op) || !isSupportedTy(op->getType())) {
+      debug() << "[slicer] unsupported operand in" << *i << "\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+// The value a terminator branches on, if any.
+static Value* getCondition(Instruction *term) {
+  if (auto *br = dyn_cast<CondBrInst>(term))
+    return br->getCondition();
+  if (auto *sw = dyn_cast<SwitchInst>(term))
+    return sw->getCondition();
+  return nullptr;
+}
+
+// True if the terminator of `bb` can be copied with some of its successors
+// redirected.
+static bool hasCopyableTerminator(BasicBlock *bb) {
+  Instruction *term = bb->getTerminator();
+  if (!isa<CondBrInst, UncondBrInst, SwitchInst>(term))
+    return false;
+  Value *cond = getCondition(term);
+  return !cond || !isBoundToModule(cond);
+}
+
+namespace {
+
+struct Region {
+  BasicBlock *start;
+  SmallPtrSet<BasicBlock*, 16> blocks;
+};
+
+}
+
+// The region that starts at `start`, which must dominate `root`: all blocks
+// that `start` dominates and that reach `root` without passing `start`
+// again. Fails if the region cannot be copied: it is too large, has a cycle,
+// or one of its blocks ends in something other than a branch or a switch.
+static optional<Region> regionFrom(BasicBlock *start, BasicBlock *root,
+                                   DominatorTree &DT) {
+  Region r = { start, {} };
+  SmallVector<BasicBlock*, 16> worklist = { root };
+  r.blocks.insert(root);
+
+  // A reachable predecessor of a block that `start` strictly dominates is
+  // dominated by `start` as well, so walking backwards stays in the region.
   while (!worklist.empty()) {
-    BasicBlock *bb = worklist.front();
-    worklist.pop();
-
-    if (bb == target)
-      continue; // reached target, don't walk past it
-
+    BasicBlock *bb = worklist.pop_back_val();
+    if (bb == start)
+      continue;
     for (BasicBlock *pred : predecessors(bb)) {
-      if (visited.count(pred))
+      if (!DT.isReachableFromEntry(pred) || !r.blocks.insert(pred).second)
         continue;
-      // every block "dominates" an unreachable one, and no path from the
-      // definition goes through it
-      if (!DT.isReachableFromEntry(pred) || !DT.dominates(target, pred))
-        continue;
-      visited.insert(pred);
-      if (visited.size() > MaxBlocks) {
-        debug() << "[slicer] block too distant "
-                << "from root, skipping\n";
-        return false;
+      if (r.blocks.size() > minotaur::config::slicer_max_blocks) {
+        debug() << "[slicer] region from " << start->getName()
+                << " is too large\n";
+        return nullopt;
       }
-      worklist.push(pred);
+      worklist.push_back(pred);
     }
   }
 
-  if (!visited.count(target))
-    return true; // no path found, but not an error
+  // The root block ends in the slice's return; its terminator is not copied.
+  for (BasicBlock *bb : r.blocks) {
+    if (bb != root && !hasCopyableTerminator(bb)) {
+      debug() << "[slicer] block " << bb->getName()
+              << " does not end in a branch or a switch\n";
+      return nullopt;
+    }
+  }
 
-  blocks.insert(visited.begin(), visited.end());
-  return true;
+  // The edges of the region are all edges between its blocks, except those
+  // back into the start block. Sort the blocks topologically; a block that
+  // is left over is on a cycle.
+  auto inRegion = [&](BasicBlock *bb) {
+    return bb != start && r.blocks.count(bb);
+  };
+  DenseMap<BasicBlock*, unsigned> pending;
+  for (BasicBlock *bb : r.blocks)
+    for (BasicBlock *succ : successors(bb))
+      if (inRegion(succ))
+        ++pending[succ];
+
+  unsigned sorted = 0;
+  worklist.push_back(start);
+  while (!worklist.empty()) {
+    BasicBlock *bb = worklist.pop_back_val();
+    ++sorted;
+    for (BasicBlock *succ : successors(bb))
+      if (inRegion(succ) && --pending[succ] == 0)
+        worklist.push_back(succ);
+  }
+  if (sorted != r.blocks.size()) {
+    debug() << "[slicer] region from " << start->getName()
+            << " has a cycle\n";
+    return nullopt;
+  }
+
+  return r;
 }
 
 namespace minotaur {
 
-//  * if a external value is outside the loop, and it does not dominates v,
-//    do not extract it
 optional<pair<reference_wrapper<Function>, Instruction*>>
 Slice::extractExpr(Value &v) {
   debug() << "[slicer] slicing value " << v << ">>>\n";
 
-  if (!isSupportedTy(v.getType())) {
-    debug() << "[slicer] unsupported type " << *v.getType() << "\n";
-    return nullopt;
-  }
-
   assert(isa<Instruction>(&v) && "Expr to be extracted must be a Instruction");
-  Instruction *vi = cast<Instruction>(&v);
-  BasicBlock *vbb = vi->getParent();
+  Instruction *root = cast<Instruction>(&v);
+  BasicBlock *rootbb = root->getParent();
 
   // Unreachable code need not be in SSA form (an instruction may use itself)
   // and optimizing it is pointless.
-  if (!DT.isReachableFromEntry(vbb)) {
+  if (!DT.isReachableFromEntry(rootbb)) {
     debug() << "[slicer] value is in an unreachable block, skipping\n";
     return nullopt;
   }
 
-  Loop *loopv = LI.getLoopFor(vbb);
-  if (loopv) {
-    debug() << "[slicer] value is in " << *loopv;
+  // Step 1: decide what to copy.
+  //
+  // The region starts as the root block alone and grows upwards, to a
+  // dominator of its start block, when an instruction asks for it.
+  Region region = { rootbb, {} };
+  region.blocks.insert(rootbb);
+  SmallPtrSet<Instruction*, 32> copied;
 
-    if (!loopv->isLoopSimplifyForm()) {
-      debug() << "[slicer] loop is not in simplified form, skipping\n";
-      return nullopt;
+  auto growTo = [&](BasicBlock *start) {
+    if (start == region.start)
+      return true;
+    auto grown = regionFrom(start, rootbb, DT);
+    if (!grown)
+      return false;
+    region = std::move(*grown);
+    return true;
+  };
+
+  // Tries to add `i` to the slice. An instruction has to end up either in a
+  // block of the region, where it is copied in place, or above the region,
+  // where it joins the prefix.
+  auto accept = [&](Instruction *i, bool may_grow) {
+    if (!isCopyable(i, DT))
+      return false;
+
+    BasicBlock *bb = i->getParent();
+    // the root block is only copied up to the root
+    if (bb == rootbb && i != root && !i->comesBefore(root))
+      return false;
+
+    if (isa<PHINode>(i)) {
+      // A phi picks its value by the edge that was taken, so its block has
+      // to be inside the region, where all edges into it are copied.
+      auto inside = [&]() {
+        return bb != region.start && region.blocks.count(bb);
+      };
+      if (!inside()) {
+        auto *idom = DT.getNode(bb)->getIDom();
+        if (!may_grow || !idom)
+          return false;
+        BasicBlock *start =
+          DT.findNearestCommonDominator(region.start, idom->getBlock());
+        if (!growTo(start) || !inside()) {
+          debug() << "[slicer] the edges into" << *i
+                  << " cannot be copied\n";
+          return false;
+        }
+      }
+    } else if (!region.blocks.count(bb)) {
+      // Not in the region, so it has to dominate it. Growing the region up
+      // to its block keeps the branches in between, which say when the root
+      // runs at all; if that is not possible it goes to the prefix.
+      if (!DT.properlyDominates(bb, region.start))
+        return false;
+      if (may_grow)
+        growTo(bb);
     }
-  }
 
-  LLVMContext &ctx = f.getContext();
-  set<Value*> visited;
+    copied.insert(i);
+    return true;
+  };
 
-  queue<tuple<Value*, unsigned>> worklist;
+  struct Candidate {
+    Instruction *inst;
+    unsigned depth;
+    bool may_grow;
+  };
+  queue<Candidate> worklist;
+  SmallPtrSet<Instruction*, 32> seen;
 
-  ValueToValueMapTy vmap;
-  set<Instruction*> insts;
-
-  worklist.push({&v, 0});
-
-  // pass 1;
-  // + duplicate instructions, leave the operands untouched
-  // + if there are intrinsic calls, create declares in the new module
-  // * if the def of a use is not copied, the use will be treated as unknown,
-  //   we will create an function argument for the def and replace the use
-  //   with the argument.
   auto harvest = [&]() {
     while (!worklist.empty()) {
-      // copy: the front element is destroyed by pop()
-      auto [w, depth] = worklist.front();
+      Candidate c = worklist.front();
       worklist.pop();
 
-      if (depth >= config::slicer_max_depth)
+      if (c.depth >= config::slicer_max_depth || !seen.insert(c.inst).second)
+        continue;
+      if (!accept(c.inst, c.may_grow))
         continue;
 
-      if (!visited.insert(w).second)
-        continue;
-
-      if (Instruction *i = dyn_cast<Instruction>(w)) {
-        BasicBlock *ibb = i->getParent();
-        if (!DT.isReachableFromEntry(ibb))
-          continue;
-
-        Loop *loopi = LI.getLoopFor(ibb);
-
-        // do not harvest instructions beyond loop boundry.
-        if (loopi != loopv)
-          continue;
-
-        if (loopi && !loopi->isLoopSimplifyForm()) {
-          debug() << "[slicer] loop is not in simplified form, skipping\n";
-          continue;
-        }
-
-        auto ops = i->operands();
-
-        // filter unknown operation by instruction
-        if (CallInst *call = dyn_cast<CallInst>(i)) {
-          auto callee = call->getCalledFunction();
-          if (!callee) {
-            debug() << "[slicer] unknown callee \n";
-            continue;
-          }
-          if (!callee->isIntrinsic()) {
-            debug() << "[slicer] non-intrinsic call: "
-                    << callee->getName() << "\n";
-            continue;
-          }
-
-          // bundle operands (e.g. a convergence token) are not arguments, so
-          // the operand checks below would not see them
-          if (call->hasOperandBundles()) {
-            debug() << "[slicer] call with operand bundles\n";
-            continue;
-          }
-
-          if (!m) {
-            m = std::make_unique<Module>("", ctx);
-            m->setDataLayout(f.getParent()->getDataLayout());
-          }
-          FunctionCallee intrindecl =
-              m->getOrInsertFunction(
-                  callee->getName(),
-                  callee->getFunctionType(),
-                  callee->getAttributes());
-
-          vmap[callee] = intrindecl.getCallee();
-          ops = call->args();
-        } else if (auto phi = dyn_cast<PHINode>(i)) {
-          bool phiHasUnknownIncome = false;
-          if (ibb != vbb) {
-            debug() << "[slicer] phi node is not in the same block as the value\n";
-            phiHasUnknownIncome = true;
-          } else {
-            unsigned incomes = phi->getNumIncomingValues();
-            for (unsigned i = 0; i < incomes; i++) {
-              BasicBlock *block = phi->getIncomingBlock(i);
-              Loop *loopphi = LI.getLoopFor(block);
-              if (loopphi != loopv || !DT.isReachableFromEntry(block)) {
-                phiHasUnknownIncome = true;
-                break;
-              }
-              if (visited.count(phi->getIncomingValue(i))) {
-                phiHasUnknownIncome = true;
-                break;
-              }
-            }
-          }
-          // if a phi node has unknown income, do not harvest
-          if (phiHasUnknownIncome) {
-            debug() << "[slicer]" << *phi << " has external or constant income\n";
-            continue;
-          }
-        }
-
-        // filter unknown operation by operand type
-        bool haveUnknownOperand = false;
-        for (auto &op : ops) {
-          if (isa<GlobalValue>(op)) {
-            debug() << "[slicer] found instruction that uses GlobalValue\n";
-            haveUnknownOperand = true;
-            break;
-          }
-          if (isa<ConstantExpr>(op)) {
-            debug() << "[slicer] found instruction that uses ConstantExpr\n";
-            haveUnknownOperand = true;
-            break;
-          }
-          // give up <i31 34, i31 ptrtoint (ptr @external_global to i31)>
-          if (auto c = dyn_cast<Constant>(op)) {
-            if (c->containsConstantExpression()) {
-              haveUnknownOperand = true;
-              break;
-            }
-          }
-          auto op_ty = op->getType();
-          if (!isSupportedTy(op_ty)) {
-            debug() << "[slicer] found instruction with operands with type "
-                    << *op_ty <<"\n";
-            haveUnknownOperand = true;
-            break;
-          }
-        }
-        if (haveUnknownOperand) {
-          continue;
-        }
-
-        insts.insert(i);
-
-        for (auto &op : i->operands()) {
-          if (!isa<Instruction>(op))
-            continue;
-          worklist.push({op, depth + 1});
-        }
-      } else {
-        report_fatal_error("[slicer] Unknown value:" + w->getName() + "\n");
-      }
+      for (auto &op : c.inst->operands())
+        if (auto *op_i = dyn_cast<Instruction>(op))
+          worklist.push({op_i, c.depth + 1, c.may_grow});
     }
   };
 
-  // The condition of a conditional branch that the slice copies, if it is an
-  // instruction. The root block ends in the slice's return instead.
-  auto copied_condition = [&](BasicBlock *bb) -> Instruction* {
-    if (bb == vbb)
-      return nullptr;
-    auto *bi = dyn_cast<CondBrInst>(bb->getTerminator());
-    return bi ? dyn_cast<Instruction>(bi->getCondition()) : nullptr;
-  };
+  // the operand tree of the root
+  worklist.push({root, 0, true});
+  harvest();
 
-  // Collects the blocks of the slice: the root block, the blocks of the
-  // harvested instructions and of the edges into harvested phis, and every
-  // block on a path from a harvested definition to its use. Fails if a use
-  // is too far away from its definition.
-  set<BasicBlock*> blocks;
-  auto collect_blocks = [&]() {
-    blocks = { vbb };
-    auto connect = [&](BasicBlock *use, Value *def) {
-      auto *def_i = dyn_cast<Instruction>(def);
-      if (!def_i || !insts.count(def_i) || def_i->getParent() == use)
-        return true;
-      debug() << "[slicer] walking from " << use->getName() << " to "
-              << def_i->getParent()->getName() << "\n";
-      return walk(use, def_i->getParent(), blocks, DT);
-    };
+  if (!copied.count(root)) {
+    debug() << "[slicer] the root cannot be copied, skipping\n";
+    return nullopt;
+  }
 
-    for (auto i : insts) {
-      blocks.insert(i->getParent());
-      if (auto *phi = dyn_cast<PHINode>(i)) {
-        // a phi uses each value at the end of its incoming block
-        for (unsigned j = 0; j < phi->getNumIncomingValues(); j++) {
-          blocks.insert(phi->getIncomingBlock(j));
-          if (!connect(phi->getIncomingBlock(j), phi->getIncomingValue(j)))
-            return false;
-        }
-      } else {
-        for (auto &op : i->operands())
-          if (!connect(i->getParent(), op))
-            return false;
-      }
-    }
+  // The branches of the region decide which path reaches the root, so their
+  // conditions are harvested like operands of the root. The region is final
+  // at this point: a condition is not worth more blocks.
+  for (auto &bb : f) {
+    if (&bb == rootbb || !region.blocks.count(&bb))
+      continue;
+    Value *cond = getCondition(bb.getTerminator());
+    if (auto *cond_i = dyn_cast_or_null<Instruction>(cond))
+      worklist.push({cond_i, 1, false});
+  }
+  harvest();
 
-    // a copied branch uses its condition; the paths added for one branch
-    // can contain further branches
-    for (bool grew = true; grew;) {
-      grew = false;
-      for (BasicBlock *bb : vector<BasicBlock*>(blocks.begin(), blocks.end())) {
-        Instruction *cond = copied_condition(bb);
-        if (!cond)
-          continue;
-        size_t before = blocks.size();
-        if (!connect(bb, cond))
+  // A copy of a freeze makes a choice of its own. That is only invisible if
+  // the original's choice is seen by nothing but copied instructions that
+  // lead to the root, which the rewrite replaces. Otherwise the freeze stays
+  // outside the slice. Dropping one can expose another, so repeat.
+  auto seenOnlyThroughRoot = [&](Instruction *fr) {
+    SmallVector<Instruction*, 8> stack = { fr };
+    SmallPtrSet<Instruction*, 8> visited;
+    while (!stack.empty()) {
+      for (User *u : stack.pop_back_val()->users()) {
+        auto *user = dyn_cast<Instruction>(u);
+        if (!user || !copied.count(user))
           return false;
-        grew |= blocks.size() != before;
+        if (user != root && visited.insert(user).second)
+          stack.push_back(user);
       }
     }
     return true;
   };
-
-  // The slice is the operand tree of the root, plus the conditions of the
-  // branches it copies: they decide which path reaches the root, so they
-  // are treated like operands of the root. Harvesting a condition can bring
-  // in more blocks, and with them more branches, so repeat until nothing is
-  // added.
-  set<Instruction*> conditions;
-  for (;;) {
-    harvest();
-
-    // if no instructions satisfied the criteria of cloning, return null.
-    if (insts.empty()) {
-      debug() << "[slicer] no eligible instruction can be harvested, "
-              << "skipping\n";
-      return nullopt;
+  for (bool changed = true; changed;) {
+    changed = false;
+    SmallVector<Instruction*, 32> snapshot(copied.begin(), copied.end());
+    for (Instruction *i : snapshot) {
+      if (isa<FreezeInst>(i) && i != root && !seenOnlyThroughRoot(i)) {
+        debug() << "[slicer] other code sees the choice of" << *i << "\n";
+        copied.erase(i);
+        changed = true;
+      }
     }
-
-    if (!collect_blocks())
-      return nullopt;
-
-    for (BasicBlock *bb : blocks)
-      if (Instruction *cond = copied_condition(bb))
-        if (conditions.insert(cond).second)
-          worklist.push({cond, 1});
-
-    if (worklist.empty())
-      break;
   }
 
-  // `insts` and `blocks` are ordered by address, which differs from run to
-  // run. Everything that shapes the slice (clone order, argument numbering,
-  // switch cases) walks these lists instead, which follow the function.
-  vector<Instruction*> ordered_insts;
-  vector<BasicBlock*> ordered_blocks;
+  // Step 2: lay the slice out. Everything from here on follows the order of
+  // the function, never the order of addresses, so the same code always
+  // gives the same slice.
+  vector<BasicBlock*> blocks = { region.start };
+  vector<Instruction*> prefix;
   for (auto &bb : f) {
-    if (blocks.count(&bb))
-      ordered_blocks.push_back(&bb);
-    for (auto &i : bb)
-      if (insts.count(&i))
-        ordered_insts.push_back(&i);
-  }
-
-  debug () << "[slicer] " << insts.size() << " instructions are harvested\n";
-  for (auto &i : ordered_insts) {
-    debug() << "[slicer] harvested instruction " << *i << "\n";
-  }
-
-  for (auto &bb : ordered_blocks) {
-    debug () << "[slicer] harvested block " << bb->getName() << "\n";
-  }
-
-
-  // pass 2
-  for (BasicBlock *orig_bb : ordered_blocks) {
-    // the root block ends in the slice's return; its own terminator is not
-    // copied, so it may be anything
-    if (orig_bb == vbb)
+    bool in_region = region.blocks.count(&bb);
+    if (in_region && &bb != region.start)
+      blocks.push_back(&bb);
+    if (in_region)
       continue;
-    Instruction *term = orig_bb->getTerminator();
-    if (!isa<CondBrInst, UncondBrInst>(term)) {
-      debug() << "[slicer] block " << orig_bb->getName()
-              << " does not end in a branch, skipping\n";
-      return nullopt;
-    }
-
-    // skip if condition of a branch is a ConstantExpr
-    if (auto *bi = dyn_cast<CondBrInst>(term)) {
-      if (isa<ConstantExpr>(bi->getCondition()))
-        return nullopt;
-    }
+    for (auto &i : bb)
+      if (copied.count(&i))
+        prefix.push_back(&i);
   }
+  // the blocks of the prefix all dominate the start block, so they form a
+  // chain; an instruction comes after the ones it uses
+  stable_sort(prefix.begin(), prefix.end(),
+              [&](Instruction *a, Instruction *b) {
+    return DT.getNode(a->getParent())->getLevel() <
+           DT.getNode(b->getParent())->getLevel();
+  });
 
-  unsigned name_count = 0;
-  // clone instructions
-  vector<Instruction *> cloned_insts;
-  for (auto inst : ordered_insts) {
-    Instruction *c = inst->clone();
-    // a debug location names the original function, and would make two
-    // otherwise identical slices look different
-    c->setDebugLoc(DebugLoc());
-    vmap[inst] = c;
-    mapping[c] = inst;
-    cloned_insts.push_back(c);
-  }
+  debug() << "[slicer] region of " << blocks.size() << " block(s) from "
+          << region.start->getName() << ", " << copied.size()
+          << " instruction(s), " << prefix.size() << " in the prefix\n";
 
-  // pass 3
-  // + duplicate blocks
-  BasicBlock *sinkbb = BasicBlock::Create(ctx, "sink");
-  new UnreachableInst(ctx, sinkbb);
-
-  set<BasicBlock *> cloned_blocks;
-  map<BasicBlock *, BasicBlock *> bmap;
-  {
-    // pass 3.1.1;
-    // + duplicate BB;
-    for (BasicBlock *orig_bb : ordered_blocks) {
-      BasicBlock *bb = BasicBlock::Create(ctx);
-      bmap[orig_bb] = bb;
-      vmap[orig_bb] = bb;
-      cloned_blocks.insert(bb);
-    }
-
-    // pass 3.1.2:
-    // + put in instructions
-    for (Instruction *i : ordered_insts) {
-      BasicBlock *dest_bb = bmap.at(i->getParent());
-      cast<Instruction>(vmap[i])->insertInto(dest_bb, dest_bb->end());
-      vmap[i]->setName("__n" + to_string(name_count++));
-    }
-
-    // pass 3.1.2:
-    // + wire branch
-    for (BasicBlock *orig_bb : ordered_blocks) {
-      if (orig_bb == vbb)
-        continue;
-      Instruction *bi = orig_bb->getTerminator();
-      Loop *loopbb = LI.getLoopFor(orig_bb);
-
-      // harvesting blocks for phis may bring in loops, we untie those loops.
-      BasicBlock *header = nullptr;
-      if (loopbb) {
-        header = loopbb->getHeader();
-      }
-
-      Instruction *cloned_bi = nullptr;
-      if (auto *cond_bi = dyn_cast<CondBrInst>(bi)) {
-        BasicBlock *truebb = nullptr, *falsebb = nullptr;
-        if (bmap.count(bi->getSuccessor(0)) && bi->getSuccessor(0) != header)
-          truebb = bmap.at(bi->getSuccessor(0));
-        else
-          truebb = sinkbb;
-        if (bmap.count(bi->getSuccessor(1)) && bi->getSuccessor(1) != header)
-          falsebb = bmap.at(bi->getSuccessor(1));
-        else
-          falsebb = sinkbb;
-        cloned_bi = CondBrInst::Create(cond_bi->getCondition(), truebb,
-                                      falsebb, bmap.at(orig_bb));
-      } else {
-        auto *uncond_bi = cast<UncondBrInst>(bi);
-        BasicBlock *jumpbb = sinkbb;
-        if (uncond_bi->getSuccessor(0) != header)
-          jumpbb = bmap.at(uncond_bi->getSuccessor(0));
-        cloned_bi = UncondBrInst::Create(jumpbb, bmap.at(orig_bb));
-      }
-      insts.insert(bi);
-      cloned_insts.push_back(cloned_bi);
-      //bb_insts[orig_bb].push_back(bi);
-      vmap[bi] = cloned_bi;
-    }
-
-    // create ret
-    ReturnInst *ret = ReturnInst::Create(ctx, vmap[&v]);
-    BasicBlock *bb = bmap.at(vbb);
-    ret->insertInto(bb, bb->end());
-  }
-
-  // pass 4;
-  // + remap the operands of duplicated instructions
-  // + if an operand value is unknown, reserve a function
-  //   parameter for it
-  set<Instruction*> cloned_set(cloned_insts.begin(),
-                               cloned_insts.end());
-  vector<Type *> argTys;
-  map<Value *, unsigned> argMap;
-  unsigned idx = 0;
-  for (auto &i : cloned_insts) {
-    RemapInstruction(i, vmap, RF_IgnoreMissingLocals);
-    for (auto &op : i->operands()) {
-      if (isa<Argument>(op) || isa<GlobalVariable>(op)) {
-        if (argMap.count(op.get()))
-          continue;
-        argTys.push_back(op->getType());
-        argMap[op.get()] = idx++;
-      } else if (auto *op_i = dyn_cast<Instruction>(op)) {
-        if (cloned_set.count(op_i))
-          continue;
-        if (argMap.count(op.get()))
-          continue;
-        argTys.push_back(op->getType());
-        argMap[op.get()] = idx++;
-      }
-    }
-  }
-  argTys.push_back(Type::getInt16Ty(ctx));
-
-  vector<BasicBlock *> block_without_preds;
-  for (auto orig_bb : ordered_blocks) {
-    BasicBlock *block = bmap.at(orig_bb);
-    if (predecessors(block).empty())
-      block_without_preds.push_back(block);
-  }
-
-  // create function
+  // Step 3: copy.
+  LLVMContext &ctx = f.getContext();
   if (!m) {
     m = std::make_unique<Module>("", ctx);
     m->setDataLayout(f.getParent()->getDataLayout());
   }
-  Function *F = Function::Create(
-      FunctionType::get(v.getType(), argTys, false),
-      GlobalValue::ExternalLinkage, "cut", *m);
 
-  for (auto &arg : F->args()) {
-    string name;
-    raw_string_ostream ss(name);
-    ss << "__n" << name_count++;
-    ss.flush();
-    arg.setName(name);
-  }
+  ValueToValueMapTy vmap;
+  for (BasicBlock *bb : blocks)
+    vmap[bb] = BasicBlock::Create(ctx);
+  auto newBlock = [&](BasicBlock *bb) { return cast<BasicBlock>(vmap[bb]); };
 
-  // pass 5:
-  // + replace the use of unknown value with the function parameter
-  for (auto &i : cloned_insts) {
-    for (auto &op : i->operands()) {
-      if (argMap.count(op.get())) {
-        Argument *Arg = F->getArg(argMap[op.get()]);
-        mapping[Arg] = op;
-        op.set(Arg);
-      }
+  // Where execution leaves the paths to the root.
+  BasicBlock *sink = nullptr;
+  auto getSink = [&]() {
+    if (!sink) {
+      sink = BasicBlock::Create(ctx, "sink");
+      new UnreachableInst(ctx, sink);
     }
-  }
-
-  // A slice that cannot be used is thrown away, and the caller moves on to
-  // the next value: a malformed slice must never stop the compilation.
-  auto discard = [&](const char *reason) {
-    debug() << "[slicer] " << reason << ", skipping\n";
-    for (BasicBlock *bb : cloned_blocks)
-      if (!bb->getParent())
-        bb->insertInto(F);
-    if (!sinkbb->getParent())
-      sinkbb->insertInto(F);
-    F->eraseFromParent();
-    return nullopt;
+    return sink;
   };
 
-  // every block is on a cycle that LoopInfo does not describe, e.g. an
-  // irreducible one
-  if (block_without_preds.empty())
-    return discard("no entry block found");
+  vector<Instruction*> clones;
+  auto copy = [&](Instruction *i, BasicBlock *into) {
+    Instruction *c = i->clone();
+    // a debug location names the original function, and would make two
+    // otherwise identical slices look different
+    c->setDebugLoc(DebugLoc());
+    c->insertInto(into, into->end());
+    clones.push_back(c);
+    return c;
+  };
+  auto copyValue = [&](Instruction *i, BasicBlock *into) {
+    Instruction *c = copy(i, into);
+    vmap[i] = c;
+    mapping[c] = i;
 
-  for (auto bb : block_without_preds) {
-    for (auto &I : make_early_inc_range(*bb)) {
-      if (PHINode *phi = dyn_cast<PHINode>(&I)) {
-        phi->replaceAllUsesWith(PoisonValue::get(phi->getType()));
-        phi->eraseFromParent();
-      }
+    if (auto *call = dyn_cast<CallInst>(i)) {
+      Function *callee = call->getCalledFunction();
+      vmap[callee] = m->getOrInsertFunction(callee->getName(),
+                                            callee->getFunctionType(),
+                                            callee->getAttributes())
+                       .getCallee();
+    }
+    // only the edges of the region lead to a copied phi
+    if (auto *phi = dyn_cast<PHINode>(c)) {
+      for (unsigned idx = phi->getNumIncomingValues(); idx-- > 0;)
+        if (!region.blocks.count(phi->getIncomingBlock(idx)))
+          phi->removeIncomingValue(idx, false);
+    }
+  };
+
+  for (Instruction *i : prefix)
+    copyValue(i, newBlock(region.start));
+
+  for (BasicBlock *bb : blocks) {
+    BasicBlock *nb = newBlock(bb);
+    for (auto &i : *bb) {
+      if (copied.count(&i))
+        copyValue(&i, nb);
+      if (&i == root)
+        break;
+    }
+
+    if (bb == rootbb) {
+      ReturnInst::Create(ctx, vmap[root], nb);
+      continue;
+    }
+
+    // An edge that leaves the region, or goes back to its start, is not on
+    // the way to the root.
+    Instruction *term = copy(bb->getTerminator(), nb);
+    term->dropUnknownNonDebugMetadata();
+    for (unsigned idx = 0; idx < term->getNumSuccessors(); ++idx) {
+      BasicBlock *succ = term->getSuccessor(idx);
+      if (succ == region.start || !region.blocks.count(succ))
+        term->setSuccessor(idx, getSink());
     }
   }
 
-  BasicBlock *entry = nullptr;
-  if (block_without_preds.size() > 1) {
-    entry = BasicBlock::Create(ctx, "entry");
-    SwitchInst *sw = SwitchInst::Create(F->getArg(idx), sinkbb, 1, entry);
-    unsigned case_id = 23;
-    for (BasicBlock *no_pred : block_without_preds) {
-      sw->addCase(ConstantInt::get(IntegerType::get(ctx, 16), case_id++), no_pred);
+  // Step 4: whatever a copy still reads from the function is a parameter.
+  SmallPtrSet<Instruction*, 32> cloned(clones.begin(), clones.end());
+  vector<Value*> inputs;
+  DenseMap<Value*, unsigned> input_index;
+  for (Instruction *c : clones) {
+    RemapInstruction(c, vmap, RF_IgnoreMissingLocals);
+    for (auto &op : c->operands()) {
+      auto *op_i = dyn_cast<Instruction>(op);
+      if (!isa<Argument>(op) && (!op_i || cloned.count(op_i)))
+        continue;
+      if (input_index.try_emplace(op.get(), inputs.size()).second)
+        inputs.push_back(op.get());
     }
   }
-  else {
-    entry = block_without_preds.front();
+
+  vector<Type*> input_types;
+  for (Value *input : inputs)
+    input_types.push_back(input->getType());
+
+  Function *F = Function::Create(
+      FunctionType::get(root->getType(), input_types, false),
+      GlobalValue::ExternalLinkage, "cut", *m);
+
+  // the attribute that changes what an instruction computes
+  if (f.hasFnAttribute(Attribute::DenormalFPEnv))
+    F->addFnAttr(f.getFnAttribute(Attribute::DenormalFPEnv));
+
+  for (BasicBlock *bb : blocks)
+    newBlock(bb)->insertInto(F);
+  if (sink)
+    sink->insertInto(F);
+
+  unsigned name_count = 0;
+  auto nextName = [&]() { return "__n" + to_string(name_count++); };
+  for (Instruction *c : clones)
+    if (!c->getType()->isVoidTy())
+      c->setName(nextName());
+
+  for (unsigned idx = 0; idx < inputs.size(); ++idx) {
+    Argument *arg = F->getArg(idx);
+    arg->setName(nextName());
+    mapping[arg] = inputs[idx];
+
+    // an input that does not dominate the root does not exist there
+    auto *input_i = dyn_cast<Instruction>(inputs[idx]);
+    if (input_i && !DT.dominates(input_i, root))
+      arg->addAttr(Attribute::get(ctx, GhostAttribute));
   }
 
-  entry->insertInto(F);
-
-  for (auto orig_bb : ordered_blocks) {
-    BasicBlock *nb = bmap.at(orig_bb);
-    if (nb != entry)
-      nb->insertInto(F);
-  }
-
-  sinkbb->insertInto(F);
-
-  // make sure sliced function is loop free. LoopInfo only finds natural
-  // loops, so look for any cycle in the CFG.
-  for (auto scc = scc_begin(F); !scc.isAtEnd(); ++scc) {
-    if (scc.hasCycle())
-      return discard("a loop is generated");
+  for (Instruction *c : clones) {
+    for (auto &op : c->operands()) {
+      auto input = input_index.find(op.get());
+      if (input != input_index.end())
+        op.set(F->getArg(input->second));
+    }
   }
 
   eliminate_dead_code(*F);
-  // validate the created function
+
+  // The construction keeps every definition above its uses. Check it anyway:
+  // a malformed slice must never stop the compilation.
   string err;
   raw_string_ostream err_stream(err);
-  bool illformed = verifyFunction(*F, &err_stream);
-  if (illformed) {
-    debug() << err << "\n" << *F;
-    return discard("illformed function generated");
+  if (verifyFunction(*F, &err_stream)) {
+    debug() << err << "\n" << *F
+            << "[slicer] illformed function generated, skipping\n";
+    F->eraseFromParent();
+    return nullopt;
   }
 
-  debug()<< *F << "\n" << "<<< end of %" << v.getName() << " <<<\n";
-
+  debug() << *F << "\n" << "<<< end of %" << v.getName() << " <<<\n";
 
   return pair<reference_wrapper<Function>, Instruction*>(*F,
-    cast<Instruction>(vmap[&v]));
+    cast<Instruction>(vmap[root]));
 }
 
 } // namespace minotaur

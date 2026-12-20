@@ -73,7 +73,6 @@ int main(int argc, char **argv) {
     llvm::FunctionAnalysisManager FAM;
     PB.registerFunctionAnalyses(FAM);
 
-    LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
     DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
 
     unsigned count = 0;
@@ -81,7 +80,7 @@ int main(int argc, char **argv) {
       for (auto &I : BB) {
         if (I.getType()->isVoidTy())
           continue;
-        Slice S(F, LI, DT);
+        Slice S(F, DT);
         if (!S.extractExpr(I).has_value())
           continue;
         if (!dump_files)

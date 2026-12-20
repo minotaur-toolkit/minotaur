@@ -413,7 +413,7 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
           continue;
         }
 
-        minotaur::Slice S(F, LI, DT);
+        minotaur::Slice S(F, DT);
         auto NewF = S.extractExpr(I);
         if (!NewF.has_value())
           continue;

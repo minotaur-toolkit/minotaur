@@ -778,6 +778,31 @@ TEST(EnumeratorTest, FindInputsAddsDominatedInstructions) {
       << dumpSketches(WithFindInputs);
 }
 
+TEST(EnumeratorTest, FindInputsLeavesGhostInputsOut) {
+  // %b has no value where the root is, so no candidate may read it.
+  auto Sketches = collectSketches(R"IR(
+define i32 @test(i1 %c, i32 %a, i32 "minotaur-ghost" %b) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %root = phi i32 [ %a, %left ], [ %b, %right ]
+  ret i32 %root
+}
+)IR", false, false, false);
+
+  ASSERT_FALSE(Sketches.empty());
+  bool UsesA = false;
+  for (const auto &Sketch : Sketches) {
+    UsesA |= Sketch.find("%a)") != std::string::npos;
+    EXPECT_EQ(Sketch.find("%b)"), std::string::npos) << Sketch;
+  }
+  EXPECT_TRUE(UsesA);
+}
+
 TEST(EnumeratorTest, SameSignIcmpRoundTripsThroughParseAndCodegen) {
   llvm::LLVMContext Ctx;
   auto M = parseTestModule(Ctx, I1CompareTestIR);

@@ -23,6 +23,7 @@ extern bool enable_depth3;
 
 extern unsigned slice_to;
 extern unsigned slicer_max_depth;
+extern unsigned slicer_max_blocks;
 
 llvm::raw_ostream &dbg();
 void set_debug(llvm::raw_ostream &os);

@@ -5,7 +5,6 @@
 #include "config.h"
 #include "slice.h"
 
-#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InstIterator.h"
@@ -51,12 +50,11 @@ SliceResult slice(const char *IR, const char *Root,
     Prepare(*F);
 
   DominatorTree DT(*F);
-  LoopInfo LI(DT);
 
   for (Instruction &I : instructions(*F)) {
     if (I.getName() != Root)
       continue;
-    Slice S(*F, LI, DT);
+    Slice S(*F, DT);
     auto Cut = S.extractExpr(I);
     if (!Cut)
       return {};
@@ -131,49 +129,6 @@ TEST(SliceTest, SkipsUnreachableBlocks) {
     })", "r").Sliced);
 }
 
-TEST(SliceTest, DoesNotFollowPhiWithUnreachableIncomingBlock) {
-  auto R = slice(R"(
-    define i1 @f(i32 %a) {
-    entry:
-      %c = icmp sgt i32 %a, 0
-      br label %join
-    join:
-      %r = phi i1 [ %c, %dead ], [ true, %entry ]
-      ret i1 %r
-    dead:
-      br label %join
-    })", "r");
-  EXPECT_FALSE(R.Sliced);
-}
-
-TEST(SliceTest, SkipsIrreducibleCycles) {
-  // %one and %two form a cycle with two entries, which LoopInfo does not
-  // report as a loop.
-  const char *IR = R"(
-    declare i1 @c()
-    define i64 @f(i64 %i) {
-    entry:
-      %b = call i1 @c()
-      br i1 %b, label %one, label %two
-    one:
-      %x = phi i64 [ %i, %entry ], [ %y, %two ]
-      %p = call i1 @c()
-      br i1 %p, label %two, label %end
-    two:
-      %y = phi i64 [ %i, %entry ], [ %x, %one ]
-      %q = call i1 @c()
-      br i1 %q, label %one, label %end
-    end:
-      %f = phi i64 [ %x, %one ], [ %y, %two ]
-      ret i64 %f
-    })";
-  // Following both incoming values of %f would pull the whole cycle in.
-  EXPECT_FALSE(slice(IR, "f").Sliced);
-  // Inside the cycle the other phi stays an argument, so these are fine.
-  EXPECT_TRUE(slice(IR, "x").Sliced);
-  EXPECT_TRUE(slice(IR, "y").Sliced);
-}
-
 TEST(SliceTest, IgnoresUnreachableBlocksBetweenDefinitionAndUse) {
   auto R = slice(R"(
     define i32 @f(i32 %x, i1 %c) {
@@ -244,52 +199,6 @@ const char *BranchOnCompare = R"(
     ret i32 %r
   })";
 
-TEST(SliceTest, FollowsConditionsOfCopiedBranches) {
-  auto R = slice(BranchOnCompare, "r");
-  ASSERT_TRUE(R.Sliced);
-  // the branch in the slice tests the compare, not a free argument
-  EXPECT_NE(R.Text.find("icmp sgt i32"), std::string::npos) << R.Text;
-  std::string Signature = R.Text.substr(0, R.Text.find('\n'));
-  EXPECT_EQ(Signature.find("i1 "), std::string::npos) << R.Text;
-}
-
-TEST(SliceTest, ConditionsCountAgainstTheDepthLimit) {
-  unsigned Saved = config::slicer_max_depth;
-  config::slicer_max_depth = 1;
-  auto R = slice(BranchOnCompare, "r");
-  config::slicer_max_depth = Saved;
-  ASSERT_TRUE(R.Sliced);
-  EXPECT_EQ(R.Text.find("icmp"), std::string::npos) << R.Text;
-}
-
-TEST(SliceTest, FollowsConditionsThroughTheBlocksTheyBringIn) {
-  // %c is defined in `entry`, which only joins the slice because the branch
-  // in `mid` uses it; the branch in `entry` then brings in %d.
-  auto R = slice(R"(
-    define i32 @f(i32 %x, i32 %y, i32 %z) {
-    entry:
-      %c = icmp sgt i32 %y, 7
-      %d = icmp ult i32 %z, 5
-      br i1 %d, label %mid, label %out
-    mid:
-      %t = mul i32 %x, 3
-      br i1 %c, label %a, label %b
-    a:
-      %p = add i32 %t, 1
-      br label %join
-    b:
-      br label %join
-    join:
-      %r = phi i32 [ %p, %a ], [ %t, %b ]
-      ret i32 %r
-    out:
-      ret i32 0
-    })", "r");
-  ASSERT_TRUE(R.Sliced);
-  EXPECT_NE(R.Text.find("icmp sgt i32"), std::string::npos) << R.Text;
-  EXPECT_NE(R.Text.find("icmp ult i32"), std::string::npos) << R.Text;
-}
-
 TEST(SliceTest, DropsDebugLocations) {
   auto R = slice(R"(
     define i32 @f(i32 %x, i32 %y) !dbg !4 {
@@ -337,12 +246,206 @@ TEST(SliceTest, RootBlockMayEndInAnyTerminator) {
     })", "r").Sliced);
 }
 
-TEST(SliceTest, SkipsWhenAnInnerBlockEndsInASwitch) {
-  EXPECT_FALSE(slice(R"(
+// ---- The shape of a slice: region, prefix, real and ghost inputs ----
+
+unsigned count(const std::string &Text, const char *Needle) {
+  unsigned N = 0;
+  for (size_t Pos = Text.find(Needle); Pos != std::string::npos;
+       Pos = Text.find(Needle, Pos + 1))
+    ++N;
+  return N;
+}
+
+std::string signature(const SliceResult &R) {
+  return R.Text.substr(0, R.Text.find('\n'));
+}
+
+TEST(SliceTest, DiamondIsCopiedWithItsBranch) {
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %c = icmp sgt i32 %y, 7
+      br i1 %c, label %a, label %b
+    a:
+      %p = add i32 %x, 1
+      br label %join
+    b:
+      %q = shl i32 %y, 2
+      br label %join
+    join:
+      %r = phi i32 [ %p, %a ], [ %q, %b ]
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  // one way in, decided by the copied compare: no selector, no free choice
+  EXPECT_EQ(signature(R), "define i32 @cut(i32 %__n4, i32 %__n5) {") << R.Text;
+  EXPECT_EQ(count(R.Text, "icmp sgt i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "= phi i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "switch"), 0u) << R.Text;
+  EXPECT_EQ(count(R.Text, "sink"), 0u) << R.Text;
+}
+
+TEST(SliceTest, FollowsPhisOutsideTheRootBlock) {
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    a:
+      %p = add i32 %x, 1
+      br label %join
+    b:
+      %q = shl i32 %y, 2
+      br label %join
+    join:
+      %m = phi i32 [ %p, %a ], [ %q, %b ]
+      br label %tail
+    tail:
+      %r = xor i32 %m, %x
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "= phi i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "add i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "shl i32"), 1u) << R.Text;
+}
+
+TEST(SliceTest, ValueOfOneArmIsAGhostInput) {
+  // %q only exists on the path through %b, so a rewrite of %r cannot use it;
+  // %t is computed before the branch, so it can.
+  auto R = slice(R"(
+    declare i32 @g()
+    define i32 @f(i32 %x, i1 %c) {
+    entry:
+      %t = call i32 @g()
+      br i1 %c, label %a, label %b
+    a:
+      %p = add i32 %t, 1
+      br label %join
+    b:
+      %q = call i32 @g()
+      br label %join
+    join:
+      %r = phi i32 [ %p, %a ], [ %q, %b ]
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(signature(R), "define i32 @cut(i1 %__n2, i32 %__n3, "
+                          "i32 \"minotaur-ghost\" %__n4) {") << R.Text;
+}
+
+TEST(SliceTest, ConditionOfOneArmIsAGhostInput) {
+  // The inner branch tests a value that only exists in %a.
+  auto R = slice(R"(
+    declare i1 @g()
+    define i32 @f(i32 %x, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %join
+    a:
+      %d = call i1 @g()
+      br i1 %d, label %a1, label %a2
+    a1:
+      br label %join
+    a2:
+      br label %join
+    join:
+      %r = phi i32 [ 1, %a1 ], [ 2, %a2 ], [ %x, %entry ]
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_NE(signature(R).find("i1 \"minotaur-ghost\""), std::string::npos)
+    << R.Text;
+}
+
+TEST(SliceTest, InstructionAboveALoopGoesToThePrefix) {
+  // %t is computed once, before the loop; the root runs in every iteration.
+  // The loop cannot be part of a region, so %t is copied as straight-line
+  // code in front of it.
+  auto R = slice(R"(
+    declare i1 @g()
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %t = mul i32 %x, 3
+      br label %loop
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+      %next = add i32 %i, %t
+      %r = xor i32 %next, %y
+      %c = call i1 @g()
+      br i1 %c, label %loop, label %exit
+    exit:
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "mul i32"), 1u) << R.Text;
+  // the phi of the loop header is a value like any other input
+  EXPECT_EQ(count(R.Text, "= phi"), 0u) << R.Text;
+  EXPECT_EQ(count(R.Text, "minotaur-ghost"), 0u) << R.Text;
+  EXPECT_EQ(count(R.Text, "br "), 0u) << R.Text;
+}
+
+TEST(SliceTest, RegionKeepsTheBranchesAboveTheRoot) {
+  // The root only runs when %x is not zero, and the slice says so.
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %t = mul i32 %y, 3
+      %c = icmp eq i32 %x, 0
+      br i1 %c, label %out, label %body
+    body:
+      %r = udiv i32 %t, %x
+      ret i32 %r
+    out:
+      ret i32 0
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "icmp eq i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "label %sink"), 1u) << R.Text;
+}
+
+TEST(SliceTest, ConditionsCountAgainstTheDepthLimit) {
+  unsigned Saved = config::slicer_max_depth;
+  config::slicer_max_depth = 1;
+  auto R = slice(BranchOnCompare, "r");
+  config::slicer_max_depth = Saved;
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "icmp"), 0u) << R.Text;
+}
+
+TEST(SliceTest, RegionIsLimitedInSize) {
+  const char *IR = R"(
+    define i32 @f(i32 %x, i1 %c) {
+    entry:
+      %t = mul i32 %x, 3
+      br i1 %c, label %a, label %b
+    a:
+      br label %join
+    b:
+      br label %join
+    join:
+      %r = add i32 %t, 1
+      ret i32 %r
+    })";
+  auto Whole = slice(IR, "r");
+  ASSERT_TRUE(Whole.Sliced);
+  EXPECT_EQ(count(Whole.Text, "br i1"), 1u) << Whole.Text;
+
+  // without room for the diamond, %t moves to the prefix
+  unsigned Saved = config::slicer_max_blocks;
+  config::slicer_max_blocks = 2;
+  auto Small = slice(IR, "r");
+  config::slicer_max_blocks = Saved;
+  ASSERT_TRUE(Small.Sliced);
+  EXPECT_EQ(count(Small.Text, "mul i32"), 1u) << Small.Text;
+  EXPECT_EQ(count(Small.Text, "br "), 0u) << Small.Text;
+}
+
+TEST(SliceTest, CopiesSwitches) {
+  auto R = slice(R"(
     define i32 @f(i32 %x, i32 %y) {
     entry:
       %a = add i32 %x, %y
-      switch i32 %x, label %left [ i32 0, label %right ]
+      switch i32 %x, label %left [ i32 0, label %right
+                                   i32 1, label %out ]
     left:
       br label %join
     right:
@@ -351,7 +454,118 @@ TEST(SliceTest, SkipsWhenAnInnerBlockEndsInASwitch) {
       %p = phi i32 [ %a, %left ], [ %y, %right ]
       %r = sub i32 %p, %y
       ret i32 %r
-    })", "r").Sliced);
+    out:
+      ret i32 0
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "switch i32"), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "label %sink"), 1u) << R.Text;
+}
+
+TEST(SliceTest, DropsTheEdgeFromAnUnreachableBlock) {
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %join
+    a:
+      %p = add i32 %x, 1
+      br label %join
+    dead:
+      br label %join
+    join:
+      %r = phi i32 [ %p, %a ], [ %x, %entry ], [ 7, %dead ]
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "i32 7"), 0u) << R.Text;
+  EXPECT_EQ(count(R.Text, "add i32"), 1u) << R.Text;
+}
+
+TEST(SliceTest, PhiOnACycleIsNotCopied) {
+  // %one and %two form a cycle with two entries, which is not a loop with
+  // a header. A phi in it would need the cycle inside the region.
+  const char *IR = R"(
+    declare i1 @c()
+    define i64 @f(i64 %i) {
+    entry:
+      %b = call i1 @c()
+      br i1 %b, label %one, label %two
+    one:
+      %x = phi i64 [ %i, %entry ], [ %y, %two ]
+      %p = call i1 @c()
+      br i1 %p, label %two, label %end
+    two:
+      %y = phi i64 [ %i, %entry ], [ %x, %one ]
+      %q = call i1 @c()
+      br i1 %q, label %one, label %end
+    end:
+      %f = phi i64 [ %x, %one ], [ %y, %two ]
+      %r = add i64 %x, 1
+      ret i64 %f
+    })";
+  EXPECT_FALSE(slice(IR, "x").Sliced);
+  EXPECT_FALSE(slice(IR, "f").Sliced);
+  // as an operand, the phi is simply an input
+  auto R = slice(IR, "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "= phi"), 0u) << R.Text;
+}
+
+TEST(SliceTest, FreezeIsCopiedOnlyIfNobodyElseSeesIt) {
+  // Both users of %fr have to agree on the value it picked.
+  auto Shared = slice(R"(
+    declare void @use(i32)
+    define i32 @f(i32 %x) {
+      %fr = freeze i32 %x
+      call void @use(i32 %fr)
+      %r = and i32 %fr, 1
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(Shared.Sliced);
+  EXPECT_EQ(count(Shared.Text, "freeze"), 0u) << Shared.Text;
+
+  // also when the other user is reached through a copied instruction
+  auto Indirect = slice(R"(
+    declare void @use(i32)
+    define i32 @f(i32 %x) {
+      %fr = freeze i32 %x
+      %a = add i32 %fr, 1
+      call void @use(i32 %a)
+      %r = and i32 %a, 1
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(Indirect.Sliced);
+  EXPECT_EQ(count(Indirect.Text, "freeze"), 0u) << Indirect.Text;
+
+  auto Private = slice(R"(
+    define i32 @f(i32 %x) {
+      %fr = freeze i32 %x
+      %a = add i32 %fr, 1
+      %r = and i32 %a, %fr
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(Private.Sliced);
+  EXPECT_EQ(count(Private.Text, "freeze"), 1u) << Private.Text;
+
+  // a freeze that is the root is replaced together with all its uses
+  EXPECT_EQ(count(slice(R"(
+    declare void @use(i32)
+    define i32 @f(i32 %x) {
+      %r = freeze i32 %x
+      call void @use(i32 %r)
+      ret i32 %r
+    })", "r").Text, "freeze"), 1u);
+}
+
+TEST(SliceTest, KeepsTheDenormalEnvironment) {
+  auto R = slice(R"(
+    define float @f(float %x) denormal_fpenv(preservesign) {
+      %r = fadd float %x, 1.0
+      ret float %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_NE(R.Text.find("denormal_fpenv(preservesign)"), std::string::npos)
+    << R.Text;
 }
 
 // Replaces instructions by copies of themselves, last one first, so that
