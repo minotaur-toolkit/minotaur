@@ -1,4 +1,5 @@
-; CHECK: xor <4 x i1>
+; CHECK: (reservedconst i4 |i4 -6|)), cost=5
+; CHECK: value is unused, skipping:  %3 = shufflevector
 define i4 @slice(<4 x i32> %0) {
 if.then32:
   %1 = icmp eq <4 x i32> %0, <i32 8, i32 0, i32 16777226, i32 0>
