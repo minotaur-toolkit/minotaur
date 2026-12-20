@@ -204,6 +204,29 @@ TEST(SliceTest, SkipsUnsupportedFloatingPointTypes) {
     })", "r").Sliced);
 }
 
+TEST(SliceTest, DropsDebugLocations) {
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i32 %y) !dbg !4 {
+      %a = add i32 %x, %y, !dbg !7
+      %r = sub i32 %a, %y, !dbg !8
+      ret i32 %r, !dbg !8
+    }
+    !llvm.dbg.cu = !{!0}
+    !llvm.module.flags = !{!2, !3}
+    !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)
+    !1 = !DIFile(filename: "t.c", directory: "/")
+    !2 = !{i32 2, !"Dwarf Version", i32 4}
+    !3 = !{i32 2, !"Debug Info Version", i32 3}
+    !4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !5, unit: !0)
+    !5 = !DISubroutineType(types: !6)
+    !6 = !{}
+    !7 = !DILocation(line: 2, column: 3, scope: !4)
+    !8 = !DILocation(line: 3, column: 3, scope: !4)
+    )", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(R.Text.find("!dbg"), std::string::npos) << R.Text;
+}
+
 // Replaces instructions by copies of themselves, last one first, so that
 // their order in memory no longer follows their order in the function.
 // `Keep` leaves that many instructions between two replaced ones.

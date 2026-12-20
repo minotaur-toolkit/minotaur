@@ -383,6 +383,9 @@ Slice::extractExpr(Value &v) {
   vector<Instruction *> cloned_insts;
   for (auto inst : ordered_insts) {
     Instruction *c = inst->clone();
+    // a debug location names the original function, and would make two
+    // otherwise identical slices look different
+    c->setDebugLoc(DebugLoc());
     vmap[inst] = c;
     mapping[c] = inst;
     cloned_insts.push_back(c);
