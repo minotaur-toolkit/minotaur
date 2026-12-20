@@ -1,8 +1,8 @@
 ; The region starts at %mid. The compare that its branch tests is above it,
 ; so it goes to the prefix; the branch of %entry is not part of the slice.
 ; CHECK: region of 4 block(s) from mid, 4 instruction(s), 1 in the prefix
-; CHECK: %__n0 = icmp sgt i32 %__n4, 7
-; CHECK: br i1 %__n0, label %1, label %2
+; CHECK: %icmp0 = icmp sgt i32 %in0, 7
+; CHECK: br i1 %icmp0, label %bb1, label %bb2
 ; CHECK-NOT: sink
 ; CHECK-NOT: cut(i1
 

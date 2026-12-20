@@ -50,6 +50,7 @@
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
@@ -123,6 +124,27 @@ static bool isCopyable(Instruction *i, DominatorTree &DT) {
     }
   }
   return true;
+}
+
+// The name of a copied value, without its number: the instruction, or the
+// intrinsic it calls ("add", "icmp", "smax", "x86_avx2_pavg_b"). It never
+// ends in a digit, so the number that follows can be told apart, and never
+// is one of the prefixes used for inputs and blocks.
+static string nameAfter(Instruction *i) {
+  string name = i->getOpcodeName();
+  if (auto *call = dyn_cast<CallInst>(i)) {
+    // "llvm.smax.i32" is the intrinsic "llvm.smax"
+    StringRef base = Intrinsic::getBaseName(call->getIntrinsicID());
+    base.consume_front("llvm.");
+    name = base.str();
+    replace(name.begin(), name.end(), '.', '_');
+  }
+  if (name == "in" || name == "ghost" || name == "bb" || name == "entry" ||
+      name == "sink")
+    name += "_";
+  if (isdigit(static_cast<unsigned char>(name.back())))
+    name += "_";
+  return name;
 }
 
 // The value a terminator branches on, if any.
@@ -513,22 +535,41 @@ Slice::extractExpr(Value &v) {
   if (sink)
     sink->insertInto(F);
 
-  unsigned name_count = 0;
-  auto nextName = [&]() { return "__n" + to_string(name_count++); };
+  // Names say what a value is and never depend on the original function, so
+  // equal code gives equal slices. A copied value is named after what
+  // computes it, followed by its position among the copied values; that
+  // number alone makes it unique. Inputs, ghost inputs and blocks are
+  // numbered on their own under prefixes that no instruction has.
+  bool renamed = false;
+  auto setName = [&](Value *value, const string &name) {
+    value->setName(name);
+    // LLVM changes a name that is already taken
+    renamed |= value->getName() != name;
+  };
+
+  unsigned value_count = 0;
   for (Instruction *c : clones)
     if (!c->getType()->isVoidTy())
-      c->setName(nextName());
+      setName(c, nameAfter(c) + to_string(value_count++));
 
+  unsigned input_count = 0, ghost_count = 0;
   for (unsigned idx = 0; idx < inputs.size(); ++idx) {
     Argument *arg = F->getArg(idx);
-    arg->setName(nextName());
     mapping[arg] = inputs[idx];
 
     // an input that does not dominate the root does not exist there
     auto *input_i = dyn_cast<Instruction>(inputs[idx]);
-    if (input_i && !DT.dominates(input_i, root))
+    if (input_i && !DT.dominates(input_i, root)) {
       arg->addAttr(Attribute::get(ctx, GhostAttribute));
+      setName(arg, "ghost" + to_string(ghost_count++));
+    } else {
+      setName(arg, "in" + to_string(input_count++));
+    }
   }
+
+  setName(newBlock(blocks[0]), "entry");
+  for (unsigned idx = 1; idx < blocks.size(); ++idx)
+    setName(newBlock(blocks[idx]), "bb" + to_string(idx));
 
   for (Instruction *c : clones) {
     for (auto &op : c->operands()) {
@@ -540,11 +581,15 @@ Slice::extractExpr(Value &v) {
 
   eliminate_dead_code(*F);
 
-  // The construction keeps every definition above its uses. Check it anyway:
-  // a malformed slice must never stop the compilation.
+  // The construction keeps every definition above its uses, and gives every
+  // value a name of its own. Check both anyway: a malformed slice must never
+  // stop the compilation, and a changed name would make the slice depend on
+  // more than its code.
   string err;
   raw_string_ostream err_stream(err);
-  if (verifyFunction(*F, &err_stream)) {
+  if (renamed)
+    err_stream << "two values of the slice were given the same name";
+  if (renamed || verifyFunction(*F, &err_stream)) {
     debug() << err << "\n" << *F
             << "[slicer] illformed function generated, skipping\n";
     F->eraseFromParent();

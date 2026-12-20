@@ -1,5 +1,5 @@
 ; CHECK: [online] synthesized solution:
-; CHECK: (select (var i1 %__n3) (var i1 %__n1) (reservedconst i1 |i1 false|))
+; CHECK: (select (var i1 %in0) (var i1 %xor1) (reservedconst i1 |i1 false|))
 ; fixme
 
 define i1 @not_false_not(i1 %x, i1 %y) {

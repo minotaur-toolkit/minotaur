@@ -1,6 +1,6 @@
 ; Debug locations name the original function and are dropped.
-; CHECK: %__n1 = sub i32 %__n0, %__n3
-; CHECK-NOT: %__n3, !dbg
+; CHECK: %sub1 = sub i32 %add0, %in1
+; CHECK-NOT: %in1, !dbg
 
 define i32 @f(i32 %x, i32 %y) !dbg !4 {
   %a = add i32 %x, %y, !dbg !7

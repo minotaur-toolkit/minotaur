@@ -1,7 +1,7 @@
 ; The root reads a phi that sits on a cycle. The phi cannot be copied, but it
 ; dominates the root, so it is simply an input.
-; CHECK: define i64 @cut(i64 %__n1) {
-; CHECK: %__n0 = add i64 %__n1, 1
+; CHECK: define i64 @cut(i64 %in0) {
+; CHECK: %add0 = add i64 %in0, 1
 ; CHECK-NOT: minotaur-ghost
 
 declare i1 @c()

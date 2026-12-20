@@ -1,10 +1,10 @@
 ; A phi that reads another phi: both diamonds and both conditions are in the
 ; slice.
 ; CHECK: region of 7 block(s) from entry
-; CHECK: %__n0 = icmp slt i32 %__n6, %__n7
-; CHECK: %__n1 = icmp eq i32 %__n8, 0
-; CHECK: %__n3 = phi i32 [ %__n2, %2 ], [ %__n7, %3 ]
-; CHECK: %__n5 = phi i32 [ %__n3, %4 ], [ %__n4, %5 ]
+; CHECK: %icmp0 = icmp slt i32 %in0, %in1
+; CHECK: %icmp1 = icmp eq i32 %in2, 0
+; CHECK: %phi3 = phi i32 [ %add2, %bb2 ], [ %in1, %bb3 ]
+; CHECK: %phi5 = phi i32 [ %phi3, %bb4 ], [ %mul4, %bb5 ]
 ; CHECK-NOT: sink
 
 define i32 @f(i32 %x, i32 %y, i32 %z) {

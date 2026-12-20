@@ -1,4 +1,4 @@
-; CHECK: (fneg float (var float %__n3))
+; CHECK: (fneg float (var float %in0))
 define float @test4(float %x) nounwind  {
 ; CHECK-LABEL: @test4(
 ; CHECK-NEXT:    [[T34:%.*]] = fneg float [[X:%.*]]

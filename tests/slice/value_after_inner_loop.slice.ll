@@ -2,10 +2,10 @@
 ; starts at the loop's block and keeps its exit branch: the root runs only
 ; when the loop is left.
 ; CHECK: region of 2 block(s) from inner, 5 instruction(s), 1 in the prefix
-; CHECK: %__n0 = mul i32 %__n5, 5
-; CHECK: %__n3 = icmp ult i32 %__n2, %__n8
-; CHECK: br i1 %__n3, label %sink, label %1
-; CHECK: %__n4 = xor i32 %__n1, %__n2
+; CHECK: %mul0 = mul i32 %in0, 5
+; CHECK: %icmp3 = icmp ult i32 %add2, %in3
+; CHECK: br i1 %icmp3, label %sink, label %bb1
+; CHECK: %xor4 = xor i32 %add1, %add2
 ; CHECK-NOT: minotaur-ghost
 
 declare i32 @g()

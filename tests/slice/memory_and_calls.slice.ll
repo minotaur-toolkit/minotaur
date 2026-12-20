@@ -1,7 +1,7 @@
 ; A load and a call are not functions of their operands. They stay outside
 ; the slice and their results are inputs.
-; CHECK: define i32 @cut(i32 %__n2, i32 %__n3, i32 %__n4) {
-; CHECK: %__n0 = add i32 %__n2, %__n3
+; CHECK: define i32 @cut(i32 %in0, i32 %in1, i32 %in2) {
+; CHECK: %add0 = add i32 %in0, %in1
 
 declare i32 @g(i32)
 define i32 @f(ptr %p, i32 %x) {

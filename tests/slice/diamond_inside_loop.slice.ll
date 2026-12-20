@@ -2,9 +2,9 @@
 ; comes from outside the loop is in the prefix, and the header phi is an
 ; input.
 ; CHECK: region of 3 block(s) from loop, 5 instruction(s), 1 in the prefix
-; CHECK: %__n0 = mul i32 %__n5, 3
-; CHECK: %__n2 = icmp eq i32 %__n1, 0
-; CHECK: %__n4 = phi i32 [ %__n3, %1 ], [ %__n7, %0 ]
+; CHECK: %mul0 = mul i32 %in0, 3
+; CHECK: %icmp2 = icmp eq i32 %and1, 0
+; CHECK: %phi4 = phi i32 [ %add3, %bb1 ], [ %in2, %entry ]
 ; CHECK-NOT: minotaur-ghost
 
 declare i32 @g()

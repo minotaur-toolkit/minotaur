@@ -1,8 +1,8 @@
 ; The phi is not in the root's block. It is copied all the same, because
 ; every edge into its block is inside the region.
 ; CHECK: region of 5 block(s) from entry
-; CHECK: %__n2 = phi i32 [ %__n0, %1 ], [ %__n1, %2 ]
-; CHECK: %__n3 = xor i32 %__n2, %__n5
+; CHECK: %phi2 = phi i32 [ %add0, %bb1 ], [ %shl1, %bb2 ]
+; CHECK: %xor3 = xor i32 %phi2, %in1
 ; CHECK-NOT: minotaur-ghost
 
 define i32 @f(i32 %x, i32 %y, i1 %c) {

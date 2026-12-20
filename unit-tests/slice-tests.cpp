@@ -279,7 +279,7 @@ TEST(SliceTest, DiamondIsCopiedWithItsBranch) {
     })", "r");
   ASSERT_TRUE(R.Sliced);
   // one way in, decided by the copied compare: no selector, no free choice
-  EXPECT_EQ(signature(R), "define i32 @cut(i32 %__n4, i32 %__n5) {") << R.Text;
+  EXPECT_EQ(signature(R), "define i32 @cut(i32 %in0, i32 %in1) {") << R.Text;
   EXPECT_EQ(count(R.Text, "icmp sgt i32"), 1u) << R.Text;
   EXPECT_EQ(count(R.Text, "= phi i32"), 1u) << R.Text;
   EXPECT_EQ(count(R.Text, "switch"), 0u) << R.Text;
@@ -330,8 +330,8 @@ TEST(SliceTest, ValueOfOneArmIsAGhostInput) {
       ret i32 %r
     })", "r");
   ASSERT_TRUE(R.Sliced);
-  EXPECT_EQ(signature(R), "define i32 @cut(i1 %__n2, i32 %__n3, "
-                          "i32 \"minotaur-ghost\" %__n4) {") << R.Text;
+  EXPECT_EQ(signature(R), "define i32 @cut(i1 %in0, i32 %in1, "
+                          "i32 \"minotaur-ghost\" %ghost0) {") << R.Text;
 }
 
 TEST(SliceTest, ConditionOfOneArmIsAGhostInput) {
@@ -523,7 +523,7 @@ TEST(SliceTest, FreezeIsCopiedOnlyIfNobodyElseSeesIt) {
       ret i32 %r
     })", "r");
   ASSERT_TRUE(Shared.Sliced);
-  EXPECT_EQ(count(Shared.Text, "freeze"), 0u) << Shared.Text;
+  EXPECT_EQ(count(Shared.Text, "= freeze"), 0u) << Shared.Text;
 
   // also when the other user is reached through a copied instruction
   auto Indirect = slice(R"(
@@ -536,7 +536,7 @@ TEST(SliceTest, FreezeIsCopiedOnlyIfNobodyElseSeesIt) {
       ret i32 %r
     })", "r");
   ASSERT_TRUE(Indirect.Sliced);
-  EXPECT_EQ(count(Indirect.Text, "freeze"), 0u) << Indirect.Text;
+  EXPECT_EQ(count(Indirect.Text, "= freeze"), 0u) << Indirect.Text;
 
   auto Private = slice(R"(
     define i32 @f(i32 %x) {
@@ -546,7 +546,7 @@ TEST(SliceTest, FreezeIsCopiedOnlyIfNobodyElseSeesIt) {
       ret i32 %r
     })", "r");
   ASSERT_TRUE(Private.Sliced);
-  EXPECT_EQ(count(Private.Text, "freeze"), 1u) << Private.Text;
+  EXPECT_EQ(count(Private.Text, "= freeze"), 1u) << Private.Text;
 
   // a freeze that is the root is replaced together with all its uses
   EXPECT_EQ(count(slice(R"(
@@ -555,7 +555,7 @@ TEST(SliceTest, FreezeIsCopiedOnlyIfNobodyElseSeesIt) {
       %r = freeze i32 %x
       call void @use(i32 %r)
       ret i32 %r
-    })", "r").Text, "freeze"), 1u);
+    })", "r").Text, "= freeze"), 1u);
 }
 
 TEST(SliceTest, KeepsTheDenormalEnvironment) {
@@ -567,6 +567,29 @@ TEST(SliceTest, KeepsTheDenormalEnvironment) {
   ASSERT_TRUE(R.Sliced);
   EXPECT_NE(R.Text.find("denormal_fpenv(preservesign)"), std::string::npos)
     << R.Text;
+}
+
+TEST(SliceTest, NamesSayWhatAValueIsAndAreNeverShared) {
+  // Each copied value carries its own number. "log2" ends in a digit, so it
+  // is kept apart from its number: without that, the second value would be
+  // called %log21, the name the 22nd value would get if it were a "log".
+  auto R = slice(R"(
+    declare float @llvm.log2.f32(float)
+    declare float @llvm.log.f32(float)
+    define float @f(float %x, float %y) {
+      %a = call float @llvm.log.f32(float %x)
+      %b = call float @llvm.log2.f32(float %a)
+      %c = fadd float %a, %b
+      %r = fadd float %c, %y
+      ret float %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(signature(R), "define float @cut(float %in0, float %in1) {")
+    << R.Text;
+  EXPECT_EQ(count(R.Text, "%log0 = "), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "%log2_1 = "), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "%fadd2 = "), 1u) << R.Text;
+  EXPECT_EQ(count(R.Text, "%fadd3 = "), 1u) << R.Text;
 }
 
 // ---- The contract, checked by running the code ----

@@ -1,5 +1,5 @@
 ; CHECK: [online] synthesized solution:
-; CHECK: (fcmp_ogt (var float %__n2) (reservedconst float |float -1.401300e-45|) b1)
+; CHECK: (fcmp_ogt (var float %in0) (reservedconst float |float -1.401300e-45|) b1)
 define i1 @src(float %0) {
 if.end35:
   %1 = fmul float %0, 2.000000e+00

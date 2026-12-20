@@ -1,7 +1,7 @@
 ; The operand tree is followed five instructions deep; what lies beyond is
 ; an input.
-; CHECK: define i32 @cut(i32 %__n5) {
-; CHECK: %__n0 = add i32 %__n5, 3
+; CHECK: define i32 @cut(i32 %in0) {
+; CHECK: %add0 = add i32 %in0, 3
 ; CHECK-NOT: , 2
 ; CHECK-NOT: , 1
 
