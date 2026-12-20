@@ -14,8 +14,10 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace llvm;
 using namespace minotaur;
@@ -27,8 +29,10 @@ struct SliceResult {
   std::string Text;
 };
 
-// Slices the instruction called `Root` in the function `f` of `IR`.
-SliceResult slice(const char *IR, const char *Root) {
+// Slices the instruction called `Root` in the function `f` of `IR`. `Prepare`
+// may change the function before it is sliced.
+SliceResult slice(const char *IR, const char *Root,
+                  std::function<void(Function &)> Prepare = {}) {
   LLVMContext Ctx;
   SMDiagnostic Err;
   std::unique_ptr<Module> M = parseAssemblyString(IR, Err, Ctx);
@@ -41,6 +45,9 @@ SliceResult slice(const char *IR, const char *Root) {
     ADD_FAILURE() << "test IR has no function f";
     return {};
   }
+
+  if (Prepare)
+    Prepare(*F);
 
   DominatorTree DT(*F);
   LoopInfo LI(DT);
@@ -195,6 +202,63 @@ TEST(SliceTest, SkipsUnsupportedFloatingPointTypes) {
       %r = fneg x86_fp80 %x
       ret x86_fp80 %r
     })", "r").Sliced);
+}
+
+// Replaces instructions by copies of themselves, last one first, so that
+// their order in memory no longer follows their order in the function.
+// `Keep` leaves that many instructions between two replaced ones.
+void reallocate(Function &F, unsigned Keep) {
+  std::vector<Instruction *> Old;
+  for (Instruction &I : instructions(F))
+    if (!I.isTerminator())
+      Old.push_back(&I);
+  std::vector<Instruction *> Garbage;
+  for (unsigned N = Old.size(); N-- > 0;) {
+    if (N % (Keep + 1))
+      continue;
+    Instruction *I = Old[N];
+    Instruction *C = I->clone();
+    C->insertBefore(I->getIterator());
+    C->takeName(I);
+    I->replaceAllUsesWith(C);
+    I->removeFromParent();
+    // freed at the end, so that a copy cannot reuse the same address
+    Garbage.push_back(I);
+  }
+  for (Instruction *I : Garbage)
+    I->deleteValue();
+}
+
+TEST(SliceTest, SliceDoesNotDependOnAddresses) {
+  const char *IR = R"(
+    declare i32 @g(i32)
+    define i32 @f(i32 %x, i1 %c) {
+    entry:
+      %p = call i32 @g(i32 1)
+      %q = call i32 @g(i32 2)
+      br i1 %c, label %left, label %right
+    left:
+      %s = call i32 @g(i32 3)
+      %a = add i32 %s, %p
+      br label %join
+    right:
+      %t = call i32 @g(i32 4)
+      %b = mul i32 %q, %t
+      br label %join
+    join:
+      %m = phi i32 [ %a, %left ], [ %b, %right ]
+      %u = call i32 @g(i32 5)
+      %v = xor i32 %u, %m
+      %r = sub i32 %v, %p
+      ret i32 %r
+    })";
+  auto Plain = slice(IR, "r");
+  ASSERT_TRUE(Plain.Sliced);
+  for (unsigned Keep = 0; Keep < 3; ++Keep) {
+    auto Moved = slice(IR, "r", [&](Function &F) { reallocate(F, Keep); });
+    ASSERT_TRUE(Moved.Sliced);
+    EXPECT_EQ(Plain.Text, Moved.Text) << "Keep = " << Keep;
+  }
 }
 
 } // namespace

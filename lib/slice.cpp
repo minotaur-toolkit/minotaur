@@ -342,18 +342,31 @@ Slice::extractExpr(Value &v) {
     }
   }
 
+  // `insts` and `blocks` are ordered by address, which differs from run to
+  // run. Everything that shapes the slice (clone order, argument numbering,
+  // switch cases) walks these lists instead, which follow the function.
+  vector<Instruction*> ordered_insts;
+  vector<BasicBlock*> ordered_blocks;
+  for (auto &bb : f) {
+    if (blocks.count(&bb))
+      ordered_blocks.push_back(&bb);
+    for (auto &i : bb)
+      if (insts.count(&i))
+        ordered_insts.push_back(&i);
+  }
+
   debug () << "[slicer] " << insts.size() << " instructions are harvested\n";
-  for (auto &i : insts) {
+  for (auto &i : ordered_insts) {
     debug() << "[slicer] harvested instruction " << *i << "\n";
   }
 
-  for (auto &bb : blocks) {
+  for (auto &bb : ordered_blocks) {
     debug () << "[slicer] harvested block " << bb->getName() << "\n";
   }
 
 
   // pass 2
-  for (BasicBlock *orig_bb : blocks) {
+  for (BasicBlock *orig_bb : ordered_blocks) {
     Instruction *term = orig_bb->getTerminator();
     if (!isa<CondBrInst, UncondBrInst, ReturnInst>(term))
       return nullopt;
@@ -368,7 +381,7 @@ Slice::extractExpr(Value &v) {
   unsigned name_count = 0;
   // clone instructions
   vector<Instruction *> cloned_insts;
-  for (auto inst : insts) {
+  for (auto inst : ordered_insts) {
     Instruction *c = inst->clone();
     vmap[inst] = c;
     mapping[c] = inst;
@@ -385,7 +398,7 @@ Slice::extractExpr(Value &v) {
   {
     // pass 3.1.1;
     // + duplicate BB;
-    for (BasicBlock *orig_bb : blocks) {
+    for (BasicBlock *orig_bb : ordered_blocks) {
       BasicBlock *bb = BasicBlock::Create(ctx);
       bmap[orig_bb] = bb;
       vmap[orig_bb] = bb;
@@ -394,23 +407,15 @@ Slice::extractExpr(Value &v) {
 
     // pass 3.1.2:
     // + put in instructions
-    for (auto &bb : f) {
-      for (auto &i : bb) {
-        if (!insts.count(&i))
-          continue;
-        BasicBlock *dest_bb = bmap.at(i.getParent());
-        cast<Instruction>(vmap[&i])->insertInto(dest_bb, dest_bb->end());
-        string name;
-        raw_string_ostream ss(name);
-        ss << "__n" << name_count++;
-        ss.flush();
-        vmap[&i]->setName(name);
-      }
+    for (Instruction *i : ordered_insts) {
+      BasicBlock *dest_bb = bmap.at(i->getParent());
+      cast<Instruction>(vmap[i])->insertInto(dest_bb, dest_bb->end());
+      vmap[i]->setName("__n" + to_string(name_count++));
     }
 
     // pass 3.1.2:
     // + wire branch
-    for (BasicBlock *orig_bb : blocks) {
+    for (BasicBlock *orig_bb : ordered_blocks) {
       if (orig_bb == vbb)
         continue;
       Instruction *bi = orig_bb->getTerminator();
@@ -483,12 +488,11 @@ Slice::extractExpr(Value &v) {
   }
   argTys.push_back(Type::getInt16Ty(ctx));
 
-  set<BasicBlock *> block_without_preds;
-  for (auto block : cloned_blocks) {
-    auto preds = predecessors(block);
-    if (preds.empty()) {
-      block_without_preds.insert(block);
-    }
+  vector<BasicBlock *> block_without_preds;
+  for (auto orig_bb : ordered_blocks) {
+    BasicBlock *block = bmap.at(orig_bb);
+    if (predecessors(block).empty())
+      block_without_preds.push_back(block);
   }
 
   // create function
@@ -557,18 +561,15 @@ Slice::extractExpr(Value &v) {
     }
   }
   else {
-    entry = *block_without_preds.begin();
+    entry = block_without_preds.front();
   }
 
   entry->insertInto(F);
 
-  for (auto &bb : f) {
-    if (bmap.count(&bb)) {
-      BasicBlock *nb = bmap[&bb];
-      if (nb == entry)
-        continue;
+  for (auto orig_bb : ordered_blocks) {
+    BasicBlock *nb = bmap.at(orig_bb);
+    if (nb != entry)
       nb->insertInto(F);
-    }
   }
 
   sinkbb->insertInto(F);
