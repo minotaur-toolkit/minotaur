@@ -367,9 +367,16 @@ Slice::extractExpr(Value &v) {
 
   // pass 2
   for (BasicBlock *orig_bb : ordered_blocks) {
+    // the root block ends in the slice's return; its own terminator is not
+    // copied, so it may be anything
+    if (orig_bb == vbb)
+      continue;
     Instruction *term = orig_bb->getTerminator();
-    if (!isa<CondBrInst, UncondBrInst, ReturnInst>(term))
+    if (!isa<CondBrInst, UncondBrInst>(term)) {
+      debug() << "[slicer] block " << orig_bb->getName()
+              << " does not end in a branch, skipping\n";
       return nullopt;
+    }
 
     // skip if condition of a branch is a ConstantExpr
     if (auto *bi = dyn_cast<CondBrInst>(term)) {

@@ -227,6 +227,47 @@ TEST(SliceTest, DropsDebugLocations) {
   EXPECT_EQ(R.Text.find("!dbg"), std::string::npos) << R.Text;
 }
 
+TEST(SliceTest, RootBlockMayEndInAnyTerminator) {
+  auto Switch = slice(R"(
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %a = add i32 %x, %y
+      %r = sub i32 %a, %y
+      switch i32 %r, label %one [ i32 0, label %two ]
+    one:
+      ret i32 1
+    two:
+      ret i32 2
+    })", "r");
+  ASSERT_TRUE(Switch.Sliced);
+  EXPECT_NE(Switch.Text.find("sub i32"), std::string::npos);
+
+  EXPECT_TRUE(slice(R"(
+    declare void @g(i32)
+    define void @f(i32 %x, i32 %y) {
+      %r = sub i32 %x, %y
+      call void @g(i32 %r)
+      unreachable
+    })", "r").Sliced);
+}
+
+TEST(SliceTest, SkipsWhenAnInnerBlockEndsInASwitch) {
+  EXPECT_FALSE(slice(R"(
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %a = add i32 %x, %y
+      switch i32 %x, label %left [ i32 0, label %right ]
+    left:
+      br label %join
+    right:
+      br label %join
+    join:
+      %p = phi i32 [ %a, %left ], [ %y, %right ]
+      %r = sub i32 %p, %y
+      ret i32 %r
+    })", "r").Sliced);
+}
+
 // Replaces instructions by copies of themselves, last one first, so that
 // their order in memory no longer follows their order in the function.
 // `Keep` leaves that many instructions between two replaced ones.
