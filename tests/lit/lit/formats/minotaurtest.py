@@ -67,9 +67,25 @@ class MinotaurTest(TestFormat):
     self.regex_check = re.compile(r"(?:;|//)\s*CHECK:(.*)")
     self.regex_check_final = re.compile(r"(?:;|//)\s*CHECK-FINAL:(.*)")
     self.regex_check_final_regex = re.compile(r"(?:;|//)\s*CHECK-FINAL-REGEX:(.*)")
+    # CHECK-ANY / CHECK-FINAL-ANY: the lines of one group are alternatives and
+    # at least one of them must be found. An optional "(name)" selects the
+    # group, so a test can have several: "; CHECK-FINAL-ANY(xor): ...".
+    self.regex_check_any = re.compile(
+      r"(?:;|//)\s*CHECK-ANY(?:\(([^)]*)\))?:(.*)")
+    self.regex_check_final_any = re.compile(
+      r"(?:;|//)\s*CHECK-FINAL-ANY(?:\(([^)]*)\))?:(.*)")
     self.regex_check_not = re.compile(r"(?:;|//)\s*CHECK-NOT:(.*)")
     self.regex_errs_out = re.compile("ERROR:.*")
     self.regex_long = re.compile(r"^(?:;|//)\s*LONG-RUNNING\b", re.MULTILINE)
+
+  @staticmethod
+  def _missing_any_groups(matches, text):
+    """Return the alternatives of each group that has no line in text."""
+    groups = {}
+    for name, needle in matches:
+      groups.setdefault(name, []).append(needle.strip())
+    return [alts for alts in groups.values()
+            if not any(a in text for a in alts)]
 
   def getTestsInDirectory(self, testSuite, path_in_suite,
                           litConfig, localConfig):
@@ -115,9 +131,12 @@ class MinotaurTest(TestFormat):
     # succeed even if an unrelated candidate hit the solver timeout below.
     final_checks = [s.strip() for s in self.regex_check_final.findall(input)]
     final_patterns = [s.strip() for s in self.regex_check_final_regex.findall(input)]
-    has_final_checks = bool(final_checks or final_patterns)
+    final_any = self.regex_check_final_any.findall(input)
+    has_final_checks = bool(final_checks or final_patterns or final_any)
     if has_final_checks:
       missing = [s for s in final_checks if s not in out]
+      missing += [" | ".join(alts) + " (any of)"
+                  for alts in self._missing_any_groups(final_any, out)]
       missing += [s for s in final_patterns if re.search(s, out, re.MULTILINE) is None]
       if exitCode != 0 or missing:
         return lit.Test.FAIL, (
@@ -148,6 +167,16 @@ class MinotaurTest(TestFormat):
           msg += _excerpt_tail(output_lines, total_lines=100)
           return lit.Test.FAIL, msg
 
+    check_any = self.regex_check_any.findall(input)
+    for alts in self._missing_any_groups(check_any, output):
+      msg = ""
+      msg += "CHECK-ANY failed: none of the alternatives was found.\n"
+      msg += "Test: " + test + "\n"
+      msg += "Command: " + " ".join(cmd) + "\n\n"
+      msg += "Expected one of (CHECK-ANY):\n" + "\n".join(alts) + "\n\n"
+      msg += _excerpt_tail(output_lines, total_lines=100)
+      return lit.Test.FAIL, msg
+
     check_nots = [s.strip() for s in self.regex_check_not.findall(input)]
     if check_nots:
       for needle in check_nots:
@@ -161,7 +190,7 @@ class MinotaurTest(TestFormat):
           return lit.Test.FAIL, msg
 
     expect_err = self.regex_errs.search(input)
-    if expect_err is None and xfail is None and not checks and not check_nots and not has_final_checks:
+    if expect_err is None and xfail is None and not checks and not check_any and not check_nots and not has_final_checks:
       # If there's no other test, correctness of the transformation should be
       # checked.
       if exitCode == 0 and output.find(ok_string) != -1 and \

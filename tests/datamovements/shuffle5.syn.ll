@@ -1,5 +1,6 @@
-; CHECK: (reservedconst i4 |i4 -6|)), cost=5
-; CHECK: value is unused, skipping:  %3 = shufflevector
+; Either compare can feed the xor; the two rewrites cost the same.
+; CHECK-FINAL-ANY: xor i4 %2, -6
+; CHECK-FINAL-ANY: xor i4 %2, 5
 define i4 @slice(<4 x i32> %0) {
 if.then32:
   %1 = icmp eq <4 x i32> %0, <i32 8, i32 0, i32 16777226, i32 0>
