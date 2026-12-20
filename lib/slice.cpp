@@ -141,7 +141,8 @@ Slice::extractExpr(Value &v) {
   //   we will create an function argument for the def and replace the use
   //   with the argument.
   while (!worklist.empty()) {
-    auto &[w, depth] = worklist.front();
+    // copy: the front element is destroyed by pop()
+    auto [w, depth] = worklist.front();
     worklist.pop();
 
     if (depth >= config::slicer_max_depth)
