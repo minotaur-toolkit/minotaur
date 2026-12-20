@@ -3,7 +3,7 @@
 ; to the sink.
 ; CHECK: switch i32 %in0, label %bb1 [
 ; CHECK: i32 2, label %sink
-; CHECK: %phi1 = phi i32 [ %add0, %bb1 ], [ %in1, %entry ], [ %in1, %entry ]
+; CHECK: %phi1 = phi i32 [ %in1, %entry ], [ %in1, %entry ], [ %add0, %bb1 ]
 
 define i32 @f(i32 %x, i32 %y) {
 entry:

@@ -574,6 +574,141 @@ TEST(SliceTest, HasNoParameterThatNothingReads) {
   EXPECT_EQ(count(R.Text, "add i32"), 0u) << R.Text;
 }
 
+// Slices `r` in two ways of writing the same code and expects one slice.
+void expectSameSlice(const char *One, const char *Other) {
+  auto A = slice(One, "r"), B = slice(Other, "r");
+  ASSERT_TRUE(A.Sliced);
+  ASSERT_TRUE(B.Sliced);
+  EXPECT_EQ(A.Text, B.Text);
+}
+
+TEST(SliceTest, OperandOrderWithoutMeaningDoesNotChangeTheSlice) {
+  // a commutative operation
+  expectSameSlice(R"(
+    define i32 @f(i32 %x, i32 %y) {
+      %a = mul i32 %x, 3
+      %r = add i32 %a, %y
+      ret i32 %r
+    })", R"(
+    define i32 @f(i32 %x, i32 %y) {
+      %a = mul i32 3, %x
+      %r = add i32 %y, %a
+      ret i32 %r
+    })");
+  expectSameSlice(R"(
+    define float @f(float %x, float %y) {
+      %a = fmul float %x, %y
+      %r = fadd float %a, %x
+      ret float %r
+    })", R"(
+    define float @f(float %x, float %y) {
+      %a = fmul float %x, %y
+      %r = fadd float %x, %a
+      ret float %r
+    })");
+  // the arguments are numbered as they are read, whatever they are called
+  expectSameSlice(R"(
+    define i32 @f(i32 %x, i32 %y) {
+      %r = sub i32 %x, %y
+      ret i32 %r
+    })", R"(
+    define i32 @f(i32 %y, i32 %x) {
+      %r = sub i32 %x, %y
+      ret i32 %r
+    })");
+  // a constant on either side
+  expectSameSlice(R"(
+    define i32 @f(i32 %x) {
+      %r = and i32 %x, 7
+      ret i32 %r
+    })", R"(
+    define i32 @f(i32 %x) {
+      %r = and i32 7, %x
+      ret i32 %r
+    })");
+  // a commutative intrinsic
+  expectSameSlice(R"(
+    declare i32 @llvm.smax.i32(i32, i32)
+    define i32 @f(i32 %x, i32 %y) {
+      %a = shl i32 %x, 1
+      %r = call i32 @llvm.smax.i32(i32 %a, i32 %y)
+      ret i32 %r
+    })", R"(
+    declare i32 @llvm.smax.i32(i32, i32)
+    define i32 @f(i32 %x, i32 %y) {
+      %a = shl i32 %x, 1
+      %r = call i32 @llvm.smax.i32(i32 %y, i32 %a)
+      ret i32 %r
+    })");
+}
+
+TEST(SliceTest, ComparisonsAreWrittenOneWay) {
+  // a < b is b > a
+  expectSameSlice(R"(
+    define i1 @f(i32 %x, i32 %y) {
+      %r = icmp slt i32 %x, %y
+      ret i1 %r
+    })", R"(
+    define i1 @f(i32 %x, i32 %y) {
+      %r = icmp sgt i32 %y, %x
+      ret i1 %r
+    })");
+  expectSameSlice(R"(
+    define i1 @f(float %x) {
+      %a = fmul float %x, %x
+      %r = fcmp ole float %a, 1.0
+      ret i1 %r
+    })", R"(
+    define i1 @f(float %x) {
+      %a = fmul float %x, %x
+      %r = fcmp oge float 1.0, %a
+      ret i1 %r
+    })");
+  // but a < b is not b < a
+  auto A = slice(R"(
+    define i1 @f(i32 %x, i32 %y) {
+      %a = mul i32 %x, 3
+      %r = icmp slt i32 %a, %y
+      ret i1 %r
+    })", "r");
+  auto B = slice(R"(
+    define i1 @f(i32 %x, i32 %y) {
+      %a = mul i32 %x, 3
+      %r = icmp slt i32 %y, %a
+      ret i1 %r
+    })", "r");
+  ASSERT_TRUE(A.Sliced);
+  ASSERT_TRUE(B.Sliced);
+  EXPECT_NE(A.Text, B.Text);
+  EXPECT_EQ(count(B.Text, "icmp sgt i32 %mul0, %in1"), 1u) << B.Text;
+}
+
+TEST(SliceTest, EdgesOfAPhiAreListedInTheOrderOfTheirBlocks) {
+  expectSameSlice(R"(
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    a:
+      br label %join
+    b:
+      br label %join
+    join:
+      %r = phi i32 [ %x, %a ], [ %y, %b ]
+      ret i32 %r
+    })", R"(
+    define i32 @f(i32 %x, i32 %y, i1 %c) {
+    entry:
+      br i1 %c, label %a, label %b
+    a:
+      br label %join
+    b:
+      br label %join
+    join:
+      %r = phi i32 [ %y, %b ], [ %x, %a ]
+      ret i32 %r
+    })");
+}
+
 TEST(SliceTest, KeepsTheDenormalEnvironment) {
   auto R = slice(R"(
     define float @f(float %x) denormal_fpenv(preservesign) {

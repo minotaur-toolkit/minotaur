@@ -16,6 +16,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 
@@ -116,10 +117,19 @@ public:
     if (vty && vty->getNumElements() > 64)
       return nullptr;
 
+    // Computing with an undefined value is a choice, and the folder may
+    // choose differently for two ways of writing the same operation. Only
+    // instructions that move values around pass it on unchanged.
+    bool moves_values = isa<InsertElementInst>(i) ||
+                        isa<ExtractElementInst>(i) ||
+                        isa<ShuffleVectorInst>(i) || isa<BitCastInst>(i);
     SmallVector<Constant*, 8> ops;
     for (auto &op : i.operands()) {
       Known c = get(op);
       if (!c)
+        return nullptr;
+      if (!moves_values && !isa<Function>(c) &&
+          (isa<UndefValue>(c) || c->containsUndefOrPoisonElement()))
         return nullptr;
       ops.push_back(c);
     }
@@ -130,7 +140,40 @@ public:
                                                ops[1], DL);
     else
       result = ConstantFoldInstOperands(&i, ops, DL);
-    return result && !isa<ConstantExpr>(result) ? result : nullptr;
+    if (!result || isa<ConstantExpr>(result))
+      return nullptr;
+    return picksItsNaN(i) ? withOneNaN(result) : result;
+  }
+
+  // An arithmetic operation may return any NaN when it returns one, and
+  // which one it gets from the folder depends on things without meaning,
+  // such as the order of the operands of an addition. Operations that only
+  // move bits around have to keep the NaN they were given.
+  static bool picksItsNaN(Instruction &i) {
+    if (!i.getType()->isFPOrFPVectorTy())
+      return false;
+    if (auto *call = dyn_cast<IntrinsicInst>(&i)) {
+      Intrinsic::ID id = call->getIntrinsicID();
+      return id != Intrinsic::fabs && id != Intrinsic::copysign;
+    }
+    return i.isBinaryOp() || isa<FPTruncInst>(i) || isa<FPExtInst>(i) ||
+           isa<SIToFPInst>(i) || isa<UIToFPInst>(i);
+  }
+
+  static Constant* withOneNaN(Constant *c) {
+    if (auto *fp = dyn_cast<ConstantFP>(c))
+      return fp->isNaN() ? ConstantFP::getQNaN(fp->getType()) : c;
+    auto *vty = dyn_cast<FixedVectorType>(c->getType());
+    if (!vty)
+      return c;
+    SmallVector<Constant*, 16> elems;
+    for (unsigned idx = 0; idx < vty->getNumElements(); ++idx) {
+      Constant *elem = c->getAggregateElement(idx);
+      if (!elem)
+        return c;
+      elems.push_back(withOneNaN(elem));
+    }
+    return ConstantVector::get(elems);
   }
 
   // The block the terminator of `bb` goes to, if that is known.

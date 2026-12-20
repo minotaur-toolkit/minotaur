@@ -529,14 +529,67 @@ Slice::extractExpr(Value &v) {
   }
 
   // Step 4: whatever a copy still reads from the function is a parameter.
-  SmallPtrSet<Instruction*, 32> cloned(clones.begin(), clones.end());
+  //
+  // Parameters are numbered in the order they are first read. Where the
+  // order of operands has no meaning it is made the same for all ways of
+  // writing the code: `add a, b` and `add b, a`, or `a < b` and `b > a`,
+  // give one slice.
   vector<Value*> inputs;
   DenseMap<Value*, unsigned> input_index;
+  DenseMap<Value*, unsigned> position;
+  for (unsigned idx = 0; idx < clones.size(); ++idx)
+    position[clones[idx]] = idx;
+  for (unsigned idx = 0; idx < blocks.size(); ++idx)
+    position[newBlock(blocks[idx])] = idx;
+
+  // copied values come first, in their order in the slice; then the
+  // parameters known so far; then values that will become parameters, which
+  // are numbered in whatever order they end up in; then constants
+  auto rank = [&](Value *value) -> pair<unsigned, unsigned> {
+    if (auto copy = position.find(value); copy != position.end())
+      return { 0, copy->second };
+    if (auto input = input_index.find(value); input != input_index.end())
+      return { 1, input->second };
+    return { isa<Constant>(value) ? 3u : 2u, 0 };
+  };
+  auto putInOrder = [&](Instruction *c) {
+    if (auto *phi = dyn_cast<PHINode>(c)) {
+      // the edges of a phi, in the order of the blocks they come from
+      vector<pair<BasicBlock*, Value*>> edges;
+      for (unsigned idx = 0; idx < phi->getNumIncomingValues(); ++idx)
+        edges.push_back({phi->getIncomingBlock(idx),
+                         phi->getIncomingValue(idx)});
+      stable_sort(edges.begin(), edges.end(), [&](auto &a, auto &b) {
+        return position[a.first] < position[b.first];
+      });
+      for (unsigned idx = 0; idx < edges.size(); ++idx) {
+        phi->setIncomingBlock(idx, edges[idx].first);
+        phi->setIncomingValue(idx, edges[idx].second);
+      }
+      return;
+    }
+
+    auto *cmp = dyn_cast<CmpInst>(c);
+    if (!cmp && !c->isCommutative())
+      return;
+    auto first = rank(c->getOperand(0)), second = rank(c->getOperand(1));
+    if (cmp) {
+      // with nothing to tell the operands apart, write it as "less than"
+      if (second < first ||
+          (first == second && cmp->getSwappedPredicate() > cmp->getPredicate()))
+        cmp->swapOperands();
+    } else if (second < first) {
+      Value *op = c->getOperand(0);
+      c->setOperand(0, c->getOperand(1));
+      c->setOperand(1, op);
+    }
+  };
+
   for (Instruction *c : clones) {
     RemapInstruction(c, vmap, RF_IgnoreMissingLocals);
+    putInOrder(c);
     for (auto &op : c->operands()) {
-      auto *op_i = dyn_cast<Instruction>(op);
-      if (!isa<Argument>(op) && (!op_i || cloned.count(op_i)))
+      if (!isa<Argument>(op) && (!isa<Instruction>(op) || position.count(op)))
         continue;
       if (input_index.try_emplace(op.get(), inputs.size()).second)
         inputs.push_back(op.get());

@@ -1,6 +1,6 @@
 ; One of the edges into the phi comes from a block that never runs. It is
 ; left out of the slice.
-; CHECK: %phi1 = phi i32 [ %add0, %bb1 ], [ %in1, %entry ]
+; CHECK: %phi1 = phi i32 [ %in1, %entry ], [ %add0, %bb1 ]
 ; CHECK-NOT: i32 7
 
 define i32 @f(i32 %x, i1 %c) {
