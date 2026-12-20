@@ -140,206 +140,224 @@ Slice::extractExpr(Value &v) {
   // * if the def of a use is not copied, the use will be treated as unknown,
   //   we will create an function argument for the def and replace the use
   //   with the argument.
-  while (!worklist.empty()) {
-    // copy: the front element is destroyed by pop()
-    auto [w, depth] = worklist.front();
-    worklist.pop();
+  auto harvest = [&]() {
+    while (!worklist.empty()) {
+      // copy: the front element is destroyed by pop()
+      auto [w, depth] = worklist.front();
+      worklist.pop();
 
-    if (depth >= config::slicer_max_depth)
-      continue;
-
-    if (!visited.insert(w).second)
-      continue;
-
-    if (Instruction *i = dyn_cast<Instruction>(w)) {
-      BasicBlock *ibb = i->getParent();
-      if (!DT.isReachableFromEntry(ibb))
+      if (depth >= config::slicer_max_depth)
         continue;
 
-      Loop *loopi = LI.getLoopFor(ibb);
-
-      // do not harvest instructions beyond loop boundry.
-      if (loopi != loopv)
+      if (!visited.insert(w).second)
         continue;
 
-      if (loopi && !loopi->isLoopSimplifyForm()) {
-        debug() << "[slicer] loop is not in simplified form, skipping\n";
-        continue;
-      }
-
-      auto ops = i->operands();
-
-      // filter unknown operation by instruction
-      if (CallInst *call = dyn_cast<CallInst>(i)) {
-        auto callee = call->getCalledFunction();
-        if (!callee) {
-          debug() << "[slicer] unknown callee \n";
+      if (Instruction *i = dyn_cast<Instruction>(w)) {
+        BasicBlock *ibb = i->getParent();
+        if (!DT.isReachableFromEntry(ibb))
           continue;
-        }
-        if (!callee->isIntrinsic()) {
-          debug() << "[slicer] non-intrinsic call: "
-                  << callee->getName() << "\n";
+
+        Loop *loopi = LI.getLoopFor(ibb);
+
+        // do not harvest instructions beyond loop boundry.
+        if (loopi != loopv)
+          continue;
+
+        if (loopi && !loopi->isLoopSimplifyForm()) {
+          debug() << "[slicer] loop is not in simplified form, skipping\n";
           continue;
         }
 
-        // bundle operands (e.g. a convergence token) are not arguments, so
-        // the operand checks below would not see them
-        if (call->hasOperandBundles()) {
-          debug() << "[slicer] call with operand bundles\n";
-          continue;
-        }
+        auto ops = i->operands();
 
-        if (!m) {
-          m = std::make_unique<Module>("", ctx);
-          m->setDataLayout(f.getParent()->getDataLayout());
-        }
-        FunctionCallee intrindecl =
-            m->getOrInsertFunction(
-                callee->getName(),
-                callee->getFunctionType(),
-                callee->getAttributes());
+        // filter unknown operation by instruction
+        if (CallInst *call = dyn_cast<CallInst>(i)) {
+          auto callee = call->getCalledFunction();
+          if (!callee) {
+            debug() << "[slicer] unknown callee \n";
+            continue;
+          }
+          if (!callee->isIntrinsic()) {
+            debug() << "[slicer] non-intrinsic call: "
+                    << callee->getName() << "\n";
+            continue;
+          }
 
-        vmap[callee] = intrindecl.getCallee();
-        ops = call->args();
-      } else if (auto phi = dyn_cast<PHINode>(i)) {
-        bool phiHasUnknownIncome = false;
-        if (ibb != vbb) {
-          debug() << "[slicer] phi node is not in the same block as the value\n";
-          phiHasUnknownIncome = true;
-        } else {
-          unsigned incomes = phi->getNumIncomingValues();
-          for (unsigned i = 0; i < incomes; i++) {
-            BasicBlock *block = phi->getIncomingBlock(i);
-            Loop *loopphi = LI.getLoopFor(block);
-            if (loopphi != loopv || !DT.isReachableFromEntry(block)) {
-              phiHasUnknownIncome = true;
-              break;
+          // bundle operands (e.g. a convergence token) are not arguments, so
+          // the operand checks below would not see them
+          if (call->hasOperandBundles()) {
+            debug() << "[slicer] call with operand bundles\n";
+            continue;
+          }
+
+          if (!m) {
+            m = std::make_unique<Module>("", ctx);
+            m->setDataLayout(f.getParent()->getDataLayout());
+          }
+          FunctionCallee intrindecl =
+              m->getOrInsertFunction(
+                  callee->getName(),
+                  callee->getFunctionType(),
+                  callee->getAttributes());
+
+          vmap[callee] = intrindecl.getCallee();
+          ops = call->args();
+        } else if (auto phi = dyn_cast<PHINode>(i)) {
+          bool phiHasUnknownIncome = false;
+          if (ibb != vbb) {
+            debug() << "[slicer] phi node is not in the same block as the value\n";
+            phiHasUnknownIncome = true;
+          } else {
+            unsigned incomes = phi->getNumIncomingValues();
+            for (unsigned i = 0; i < incomes; i++) {
+              BasicBlock *block = phi->getIncomingBlock(i);
+              Loop *loopphi = LI.getLoopFor(block);
+              if (loopphi != loopv || !DT.isReachableFromEntry(block)) {
+                phiHasUnknownIncome = true;
+                break;
+              }
+              if (visited.count(phi->getIncomingValue(i))) {
+                phiHasUnknownIncome = true;
+                break;
+              }
             }
-            if (visited.count(phi->getIncomingValue(i))) {
-              phiHasUnknownIncome = true;
+          }
+          // if a phi node has unknown income, do not harvest
+          if (phiHasUnknownIncome) {
+            debug() << "[slicer]" << *phi << " has external or constant income\n";
+            continue;
+          }
+        }
+
+        // filter unknown operation by operand type
+        bool haveUnknownOperand = false;
+        for (auto &op : ops) {
+          if (isa<GlobalValue>(op)) {
+            debug() << "[slicer] found instruction that uses GlobalValue\n";
+            haveUnknownOperand = true;
+            break;
+          }
+          if (isa<ConstantExpr>(op)) {
+            debug() << "[slicer] found instruction that uses ConstantExpr\n";
+            haveUnknownOperand = true;
+            break;
+          }
+          // give up <i31 34, i31 ptrtoint (ptr @external_global to i31)>
+          if (auto c = dyn_cast<Constant>(op)) {
+            if (c->containsConstantExpression()) {
+              haveUnknownOperand = true;
               break;
             }
           }
-        }
-        // if a phi node has unknown income, do not harvest
-        if (phiHasUnknownIncome) {
-          debug() << "[slicer]" << *phi << " has external or constant income\n";
-          continue;
-        }
-      }
-
-      // filter unknown operation by operand type
-      bool haveUnknownOperand = false;
-      for (auto &op : ops) {
-        if (isa<GlobalValue>(op)) {
-          debug() << "[slicer] found instruction that uses GlobalValue\n";
-          haveUnknownOperand = true;
-          break;
-        }
-        if (isa<ConstantExpr>(op)) {
-          debug() << "[slicer] found instruction that uses ConstantExpr\n";
-          haveUnknownOperand = true;
-          break;
-        }
-        // give up <i31 34, i31 ptrtoint (ptr @external_global to i31)>
-        if (auto c = dyn_cast<Constant>(op)) {
-          if (c->containsConstantExpression()) {
+          auto op_ty = op->getType();
+          if (!isSupportedTy(op_ty)) {
+            debug() << "[slicer] found instruction with operands with type "
+                    << *op_ty <<"\n";
             haveUnknownOperand = true;
             break;
           }
         }
-        auto op_ty = op->getType();
-        if (!isSupportedTy(op_ty)) {
-          debug() << "[slicer] found instruction with operands with type "
-                  << *op_ty <<"\n";
-          haveUnknownOperand = true;
-          break;
+        if (haveUnknownOperand) {
+          continue;
         }
-      }
-      if (haveUnknownOperand) {
-        continue;
-      }
 
-      insts.insert(i);
+        insts.insert(i);
 
-      for (auto &op : i->operands()) {
-        if (!isa<Instruction>(op))
-          continue;
-        worklist.push({op, depth + 1});
+        for (auto &op : i->operands()) {
+          if (!isa<Instruction>(op))
+            continue;
+          worklist.push({op, depth + 1});
+        }
+      } else {
+        report_fatal_error("[slicer] Unknown value:" + w->getName() + "\n");
       }
-    } else {
-      report_fatal_error("[slicer] Unknown value:" + w->getName() + "\n");
     }
-  }
+  };
 
-  // if no instructions satisfied the criteria of cloning, return null.
-  if (insts.empty()) {
-    debug() << "[slicer] no eligible instruction can be harvested, skipping\n";
-    return nullopt;
-  }
+  // The condition of a conditional branch that the slice copies, if it is an
+  // instruction. The root block ends in the slice's return instead.
+  auto copied_condition = [&](BasicBlock *bb) -> Instruction* {
+    if (bb == vbb)
+      return nullptr;
+    auto *bi = dyn_cast<CondBrInst>(bb->getTerminator());
+    return bi ? dyn_cast<Instruction>(bi->getCondition()) : nullptr;
+  };
 
+  // Collects the blocks of the slice: the root block, the blocks of the
+  // harvested instructions and of the edges into harvested phis, and every
+  // block on a path from a harvested definition to its use. Fails if a use
+  // is too far away from its definition.
   set<BasicBlock*> blocks;
-  blocks.insert(vbb);
-  map<BasicBlock*, set<BasicBlock*>> bb_deps;
-  for (auto i : insts) {
-    blocks.insert(i->getParent());
-    // incoming block -> def block
-    if (auto *phi = dyn_cast<PHINode>(i)) {
-      for (unsigned j = 0; j < phi->getNumIncomingValues(); j++) {
-        BasicBlock *incomebb = phi->getIncomingBlock(j);
-        blocks.insert(incomebb);
-        Value *incomev = phi->getIncomingValue(j);
-        if (!isa<Instruction>(incomev))
-          continue;
-        Instruction *incomei = cast<Instruction>(incomev);
-        if (!insts.count(incomei))
-          continue;
-        if (incomebb == incomei->getParent())
-          continue;
-        bb_deps[incomebb].insert(incomei->getParent());
-      }
-    } else {
-      // use block -> def block
-      for (auto &op : i->operands()) {
-        if (!isa<Instruction>(op))
-          continue;
-        Instruction *op_i = cast<Instruction>(op);
-        if (!insts.count(op_i))
-          continue;
-        if (op_i->getParent() == i->getParent())
-          continue;
-        bb_deps[i->getParent()].insert(op_i->getParent());
+  auto collect_blocks = [&]() {
+    blocks = { vbb };
+    auto connect = [&](BasicBlock *use, Value *def) {
+      auto *def_i = dyn_cast<Instruction>(def);
+      if (!def_i || !insts.count(def_i) || def_i->getParent() == use)
+        return true;
+      debug() << "[slicer] walking from " << use->getName() << " to "
+              << def_i->getParent()->getName() << "\n";
+      return walk(use, def_i->getParent(), blocks, DT);
+    };
+
+    for (auto i : insts) {
+      blocks.insert(i->getParent());
+      if (auto *phi = dyn_cast<PHINode>(i)) {
+        // a phi uses each value at the end of its incoming block
+        for (unsigned j = 0; j < phi->getNumIncomingValues(); j++) {
+          blocks.insert(phi->getIncomingBlock(j));
+          if (!connect(phi->getIncomingBlock(j), phi->getIncomingValue(j)))
+            return false;
+        }
+      } else {
+        for (auto &op : i->operands())
+          if (!connect(i->getParent(), op))
+            return false;
       }
     }
-  }
 
-  // cond -> def block
-  for (BasicBlock *bb : blocks) {
-    Instruction *term = bb->getTerminator();
-
-    auto *bi = dyn_cast<CondBrInst>(term);
-    if (!bi)
-      continue;
-
-    Value *cond = bi->getCondition();
-
-    if (!isa<Instruction>(cond))
-      continue;
-    Instruction *cond_i = cast<Instruction>(cond);
-    BasicBlock *cond_bb = cond_i->getParent();
-    if (insts.contains(cond_i) && cond_bb != bb) {
-      bb_deps[bb].insert(cond_bb);
-    }
-  }
-
-  for (auto &[from, tos] : bb_deps) {
-    for (auto to : tos) {
-      debug() << "[slicer] walking from " << from->getName() << " to "
-              << to->getName() << "\n";
-      if (!walk(from, to, blocks, DT)) {
-        return nullopt;
+    // a copied branch uses its condition; the paths added for one branch
+    // can contain further branches
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (BasicBlock *bb : vector<BasicBlock*>(blocks.begin(), blocks.end())) {
+        Instruction *cond = copied_condition(bb);
+        if (!cond)
+          continue;
+        size_t before = blocks.size();
+        if (!connect(bb, cond))
+          return false;
+        grew |= blocks.size() != before;
       }
     }
+    return true;
+  };
+
+  // The slice is the operand tree of the root, plus the conditions of the
+  // branches it copies: they decide which path reaches the root, so they
+  // are treated like operands of the root. Harvesting a condition can bring
+  // in more blocks, and with them more branches, so repeat until nothing is
+  // added.
+  set<Instruction*> conditions;
+  for (;;) {
+    harvest();
+
+    // if no instructions satisfied the criteria of cloning, return null.
+    if (insts.empty()) {
+      debug() << "[slicer] no eligible instruction can be harvested, "
+              << "skipping\n";
+      return nullopt;
+    }
+
+    if (!collect_blocks())
+      return nullopt;
+
+    for (BasicBlock *bb : blocks)
+      if (Instruction *cond = copied_condition(bb))
+        if (conditions.insert(cond).second)
+          worklist.push({cond, 1});
+
+    if (worklist.empty())
+      break;
   }
 
   // `insts` and `blocks` are ordered by address, which differs from run to

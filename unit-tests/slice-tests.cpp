@@ -2,6 +2,7 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "gtest/gtest.h"
+#include "config.h"
 #include "slice.h"
 
 #include "llvm/Analysis/LoopInfo.h"
@@ -202,6 +203,68 @@ TEST(SliceTest, SkipsUnsupportedFloatingPointTypes) {
       %r = fneg x86_fp80 %x
       ret x86_fp80 %r
     })", "r").Sliced);
+}
+
+const char *BranchOnCompare = R"(
+  define i32 @f(i32 %x, i32 %y) {
+  entry:
+    %t = mul i32 %x, 3
+    %c = icmp sgt i32 %y, 7
+    br i1 %c, label %a, label %b
+  a:
+    %p = add i32 %t, 1
+    br label %join
+  b:
+    br label %join
+  join:
+    %r = phi i32 [ %p, %a ], [ %t, %b ]
+    ret i32 %r
+  })";
+
+TEST(SliceTest, FollowsConditionsOfCopiedBranches) {
+  auto R = slice(BranchOnCompare, "r");
+  ASSERT_TRUE(R.Sliced);
+  // the branch in the slice tests the compare, not a free argument
+  EXPECT_NE(R.Text.find("icmp sgt i32"), std::string::npos) << R.Text;
+  std::string Signature = R.Text.substr(0, R.Text.find('\n'));
+  EXPECT_EQ(Signature.find("i1 "), std::string::npos) << R.Text;
+}
+
+TEST(SliceTest, ConditionsCountAgainstTheDepthLimit) {
+  unsigned Saved = config::slicer_max_depth;
+  config::slicer_max_depth = 1;
+  auto R = slice(BranchOnCompare, "r");
+  config::slicer_max_depth = Saved;
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(R.Text.find("icmp"), std::string::npos) << R.Text;
+}
+
+TEST(SliceTest, FollowsConditionsThroughTheBlocksTheyBringIn) {
+  // %c is defined in `entry`, which only joins the slice because the branch
+  // in `mid` uses it; the branch in `entry` then brings in %d.
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i32 %y, i32 %z) {
+    entry:
+      %c = icmp sgt i32 %y, 7
+      %d = icmp ult i32 %z, 5
+      br i1 %d, label %mid, label %out
+    mid:
+      %t = mul i32 %x, 3
+      br i1 %c, label %a, label %b
+    a:
+      %p = add i32 %t, 1
+      br label %join
+    b:
+      br label %join
+    join:
+      %r = phi i32 [ %p, %a ], [ %t, %b ]
+      ret i32 %r
+    out:
+      ret i32 0
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_NE(R.Text.find("icmp sgt i32"), std::string::npos) << R.Text;
+  EXPECT_NE(R.Text.find("icmp ult i32"), std::string::npos) << R.Text;
 }
 
 TEST(SliceTest, DropsDebugLocations) {
