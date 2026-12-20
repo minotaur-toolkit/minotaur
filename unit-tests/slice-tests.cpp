@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 #include "config.h"
 #include "slice.h"
+#include "slice-check.h"
 
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/Dominators.h"
@@ -566,6 +567,143 @@ TEST(SliceTest, KeepsTheDenormalEnvironment) {
   ASSERT_TRUE(R.Sliced);
   EXPECT_NE(R.Text.find("denormal_fpenv(preservesign)"), std::string::npos)
     << R.Text;
+}
+
+// ---- The contract, checked by running the code ----
+
+void expectContract(const char *IR) {
+  LLVMContext Ctx;
+  SMDiagnostic Err;
+  std::unique_ptr<Module> M = parseAssemblyString(IR, Err, Ctx);
+  ASSERT_TRUE(M) << Err.getMessage().str();
+  std::string Report;
+  raw_string_ostream OS(Report);
+  ContractStats Stats;
+  for (Function &F : *M)
+    Stats += checkSliceContract(F, 300, 7, OS);
+  EXPECT_EQ(Stats.violations, 0u) << Report;
+  EXPECT_GT(Stats.checks, Stats.inconclusive) << "nothing was compared";
+}
+
+TEST(SliceContract, DiamondsAndGhosts) {
+  expectContract(R"(
+    declare i32 @g()
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %t = call i32 @g()
+      %c = icmp slt i32 %x, %y
+      br i1 %c, label %a, label %b
+    a:
+      %p = add i32 %t, %x
+      %d = icmp eq i32 %p, 0
+      br i1 %d, label %a1, label %join
+    a1:
+      %u = call i32 @g()
+      br label %join
+    b:
+      %q = call i32 @g()
+      %s = mul i32 %q, %y
+      br label %join
+    join:
+      %m = phi i32 [ %p, %a ], [ %u, %a1 ], [ %s, %b ]
+      %n = phi i32 [ %x, %a ], [ %p, %a1 ], [ %q, %b ]
+      br label %tail
+    tail:
+      %r = sub i32 %m, %n
+      %z = xor i32 %r, %t
+      ret i32 %z
+    })");
+}
+
+TEST(SliceContract, LoopsRecomputeTheirValues) {
+  // Every instruction runs many times with different values; a slice has to
+  // return the value of the current iteration.
+  expectContract(R"(
+    declare i32 @g()
+    define i32 @f(i32 %x, i32 %n) {
+    entry:
+      %t = mul i32 %x, 3
+      br label %loop
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+      %acc = phi i32 [ %t, %entry ], [ %sum, %latch ]
+      %v = call i32 @g()
+      %odd = and i32 %v, 1
+      %c = icmp eq i32 %odd, 0
+      br i1 %c, label %even, label %latch
+    even:
+      %w = add i32 %v, %t
+      br label %latch
+    latch:
+      %m = phi i32 [ %w, %even ], [ %i, %loop ]
+      %sum = add i32 %acc, %m
+      %next = add i32 %i, 1
+      %lim = and i32 %n, 7
+      %done = icmp ugt i32 %next, %lim
+      br i1 %done, label %exit, label %loop
+    exit:
+      %r = sub i32 %sum, %t
+      ret i32 %r
+    })");
+}
+
+TEST(SliceContract, NestedLoopsAndValuesFromInnerLoops) {
+  expectContract(R"(
+    declare i32 @g()
+    define i32 @f(i32 %x, i32 %n) {
+    entry:
+      br label %outer
+    outer:
+      %i = phi i32 [ 0, %entry ], [ %i.next, %outer.latch ]
+      %a = call i32 @g()
+      br label %inner
+    inner:
+      %j = phi i32 [ 0, %outer ], [ %j.next, %inner ]
+      %b = call i32 @g()
+      %k = add i32 %b, %a
+      %j.next = add i32 %j, 1
+      %jc = icmp ult i32 %j.next, 3
+      br i1 %jc, label %inner, label %outer.latch
+    outer.latch:
+      %last = xor i32 %k, %i
+      %i.next = add i32 %i, 1
+      %lim = and i32 %n, 3
+      %ic = icmp ult i32 %i.next, %lim
+      br i1 %ic, label %outer, label %exit
+    exit:
+      %r = add i32 %last, %x
+      ret i32 %r
+    })");
+}
+
+TEST(SliceContract, SwitchesAndIrreducibleCycles) {
+  expectContract(R"(
+    declare i32 @g()
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %s = and i32 %x, 3
+      switch i32 %s, label %d [ i32 0, label %one
+                                i32 1, label %two
+                                i32 2, label %two ]
+    one:
+      %p = phi i32 [ %y, %entry ], [ %q1, %two ]
+      %p1 = add i32 %p, 1
+      %c1 = call i32 @g()
+      %b1 = icmp slt i32 %c1, 0
+      br i1 %b1, label %two, label %end
+    two:
+      %q = phi i32 [ %x, %entry ], [ %x, %entry ], [ %p1, %one ]
+      %q1 = mul i32 %q, 3
+      %c2 = call i32 @g()
+      %b2 = icmp slt i32 %c2, 0
+      br i1 %b2, label %one, label %end
+    d:
+      br label %end
+    end:
+      %r = phi i32 [ %p1, %one ], [ %q1, %two ], [ %s, %d ]
+      %z = sub i32 %r, %s
+      ret i32 %z
+    })");
 }
 
 // Replaces instructions by copies of themselves, last one first, so that

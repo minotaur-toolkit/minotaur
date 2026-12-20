@@ -1,8 +1,10 @@
 // Copyright (c) 2020-present, author: Zhengyang Liu (liuz@cs.utah.edu).
 // Distributed under the MIT license that can be found in the LICENSE file.
 #include "slice.h"
+#include "slice-check.h"
 #include "config.h"
 
+#include "llvm/IR/Verifier.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -32,6 +34,11 @@ static cl::opt<bool> dump_files("dump-files",
   llvm::cl::desc("if enabled, dump the sliced bitcode to files"),
   llvm::cl::init(false), llvm::cl::cat(minotaur_slice));
 
+static cl::opt<unsigned> check_runs("check",
+  llvm::cl::desc("run every function this many times on random inputs and "
+                 "check that each slice returns the value of its root"),
+  llvm::cl::init(0), llvm::cl::cat(minotaur_slice));
+
 static llvm::ExitOnError ExitOnErr;
 
 // adapted from llvm-dis.cpp
@@ -55,15 +62,28 @@ int main(int argc, char **argv) {
   llvm::EnableDebugBuffering = true;
   llvm::LLVMContext Context;
 
-  // the slicer reports what it does on the debug stream
-  config::debug_slicer = true;
-  config::set_debug(llvm::outs());
-
   llvm::cl::ParseCommandLineOptions(argc, argv, "Minotaur Program Slicer\n");
 
   auto M = openInputFile(Context, opt_file);
   if (!M)
     return 1;
+  // the slicer is only ever given valid IR
+  if (llvm::verifyModule(*M, &llvm::errs()))
+    return 1;
+
+  if (check_runs) {
+    ContractStats stats;
+    for (auto &F : *M)
+      stats += checkSliceContract(F, check_runs, 1, llvm::errs());
+    llvm::outs() << "slices=" << stats.slices << " checks=" << stats.checks
+                 << " inconclusive=" << stats.inconclusive
+                 << " violations=" << stats.violations << "\n";
+    return stats.violations ? 2 : 0;
+  }
+
+  // the slicer reports what it does on the debug stream
+  config::debug_slicer = true;
+  config::set_debug(llvm::outs());
 
   for (auto &F : *M) {
     if (F.isDeclaration())

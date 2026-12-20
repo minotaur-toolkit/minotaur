@@ -156,7 +156,7 @@ add_library(config STATIC "lib/config.cpp"
                          "${PROJECT_BINARY_DIR}/minotaur_gen.h")
 add_dependencies(config generate_version)
 
-add_library(slice STATIC "lib/slice.cpp")
+add_library(slice STATIC "lib/slice.cpp" "lib/slice-check.cpp")
 target_link_libraries(slice PRIVATE utils config)
 
 add_library(synthesizer STATIC ${SYNTHESIZER_SRC})
