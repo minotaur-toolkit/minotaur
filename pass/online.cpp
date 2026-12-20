@@ -138,15 +138,11 @@ llvm::cl::opt<bool> enable_depth3(
     llvm::cl::desc("minotaur: enable depth-3 enumeration"),
     llvm::cl::init(false));
 
+// The replacement has to exist at the use it takes over. It is either a new
+// instruction right behind the root, or a value the slice already had.
 static bool dom_check(llvm::Value *V, DominatorTree &DT, llvm::Use &U) {
-  if (auto I = dyn_cast<Instruction>(V)) {
-    for (auto &op : I->operands()) {
-      if (auto opI = dyn_cast<Instruction>(op)) {
-        if (!DT.dominates(opI, U)) return false;
-      }
-    }
-  }
-  return true;
+  auto *I = dyn_cast<Instruction>(V);
+  return !I || DT.dominates(I, U);
 }
 
 // True if nothing observable depends on the value of I: every chain of users
