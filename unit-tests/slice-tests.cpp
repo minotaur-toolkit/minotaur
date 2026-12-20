@@ -174,6 +174,29 @@ TEST(SliceTest, SkipsIrreducibleCycles) {
   EXPECT_TRUE(slice(IR, "y").Sliced);
 }
 
+TEST(SliceTest, IgnoresUnreachableBlocksBetweenDefinitionAndUse) {
+  auto R = slice(R"(
+    define i32 @f(i32 %x, i1 %c) {
+    entry:
+      br label %mid
+    mid:
+      %t = add i32 %x, 1
+      br i1 %c, label %left, label %right
+    left:
+      br label %final
+    dead:
+      br label %final
+    right:
+      br label %final
+    final:
+      %r = mul i32 %t, %x
+      ret i32 %r
+    })", "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_NE(R.Text.find("add i32"), std::string::npos) << R.Text;
+  EXPECT_EQ(R.Text.find("switch"), std::string::npos) << R.Text;
+}
+
 TEST(SliceTest, SkipsAggregateValues) {
   EXPECT_FALSE(slice(R"(
     @gv = external global i8

@@ -71,7 +71,9 @@ static bool walk(BasicBlock *current, BasicBlock *target,
     for (BasicBlock *pred : predecessors(bb)) {
       if (visited.count(pred))
         continue;
-      if (!DT.dominates(target, pred))
+      // every block "dominates" an unreachable one, and no path from the
+      // definition goes through it
+      if (!DT.isReachableFromEntry(pred) || !DT.dominates(target, pred))
         continue;
       visited.insert(pred);
       if (visited.size() > MaxBlocks) {
