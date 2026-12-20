@@ -39,6 +39,10 @@ static cl::opt<unsigned> check_runs("check",
                  "check that each slice returns the value of its root"),
   llvm::cl::init(0), llvm::cl::cat(minotaur_slice));
 
+static cl::opt<string> opt_root("root",
+  llvm::cl::desc("only slice the instructions with this name"),
+  llvm::cl::value_desc("name"), llvm::cl::cat(minotaur_slice));
+
 static llvm::ExitOnError ExitOnErr;
 
 // adapted from llvm-dis.cpp
@@ -99,6 +103,8 @@ int main(int argc, char **argv) {
     for (auto &BB : F) {
       for (auto &I : BB) {
         if (I.getType()->isVoidTy())
+          continue;
+        if (!opt_root.empty() && I.getName() != opt_root)
           continue;
         Slice S(F, DT);
         if (!S.extractExpr(I).has_value())

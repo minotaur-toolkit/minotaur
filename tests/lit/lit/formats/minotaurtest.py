@@ -94,15 +94,29 @@ class MinotaurTest(TestFormat):
       filepath = os.path.join(source_path, filename)
       if not filename.startswith('.') and \
           not os.path.isdir(filepath) and \
-          filename.endswith('.syn.ll'):
+          filename.endswith(('.syn.ll', '.slice.ll')):
         yield lit.Test.Test(testSuite, path_in_suite + (filename,), localConfig)
 
 
   def execute(self, test, litConfig):
     test = test.getSourcePath()
 
-    opt_tv = test.endswith('.syn.ll')
-    if opt_tv:
+    # A .slice.ll test is about the slicer alone: the slice of the
+    # instruction called %root is printed and matched against the CHECK
+    # lines, after the contract of the slicer has been checked by running
+    # every function of the file on random inputs.
+    slice_test = test.endswith('.slice.ll')
+    if slice_test:
+      if not os.path.isfile('minotaur-slice'):
+        return lit.Test.UNSUPPORTED, ''
+      out, err, exitCode = executeCommand(
+        ['./minotaur-slice', '-check=300', test])
+      if exitCode != 0:
+        return lit.Test.FAIL, (
+          "The slices of this file do not return the values of their "
+          "roots (exit " + str(exitCode) + ").\n" + out + err)
+      cmd = ['./minotaur-slice', '-root=root']
+    else:
       cmd = ['./opt-minotaur.sh', '-S']
       if not os.path.isfile('opt-minotaur.sh'):
         return lit.Test.UNSUPPORTED, ''
@@ -126,6 +140,11 @@ class MinotaurTest(TestFormat):
     out, err, exitCode = executeCommand(cmd)
     output = out + err
     output_lines = output.splitlines()
+
+    if slice_test and exitCode != 0:
+      return lit.Test.FAIL, (
+        "minotaur-slice failed (exit " + str(exitCode) + ").\n" +
+        _excerpt_tail(output_lines, total_lines=100))
 
     # Check the emitted IR, excluding candidate/debug output. These checks must
     # succeed even if an unrelated candidate hit the solver timeout below.
@@ -188,6 +207,9 @@ class MinotaurTest(TestFormat):
           msg += "Forbidden (CHECK-NOT):\n" + needle + "\n\n"
           msg += _excerpt_tail(output_lines, total_lines=100)
           return lit.Test.FAIL, msg
+
+    if slice_test:
+      return lit.Test.PASS, ''
 
     expect_err = self.regex_errs.search(input)
     if expect_err is None and xfail is None and not checks and not check_any and not check_nots and not has_final_checks:

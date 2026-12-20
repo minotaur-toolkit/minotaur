@@ -348,6 +348,7 @@ configure_file(
 add_custom_target("check"
                   COMMAND ${CMAKE_COMMAND}
                           -P "${PROJECT_BINARY_DIR}/run-check.cmake"
-                  DEPENDS "online" "minotaur-cs" ${MINOTAUR_UNIT_TEST_TARGETS}
+                  DEPENDS "online" "minotaur-cs" "minotaur-slice"
+                          ${MINOTAUR_UNIT_TEST_TARGETS}
                   USES_TERMINAL
 )
