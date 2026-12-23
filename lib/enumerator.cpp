@@ -1850,7 +1850,6 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
   unsigned APPROX_PRUNED = 0, ILLFORMED_PRUNED = 0;
   unsigned FP_DOMAIN_PRUNED = 0;
   unsigned VERIFY_EXCEPTIONS = 0;
-  unsigned ZERO_COST_SKIPPED = 0;
   unsigned COST_BOUND_PRUNED = 0;
   unsigned MACHINE_COST_REJECTED = 0;
   unsigned ACCEPTED = 0;
@@ -2378,10 +2377,9 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
               << ", original cost (uops=" << costBefore << "), \n"
               << *Tgt << "\n";
 
-      if (!costAfter || !costBefore) {
-        ZERO_COST_SKIPPED++;
-        debug() << "[enumerator] cost is zero, skip\n";
-      } else if (config::ignore_machine_cost || costAfter < costBefore) {
+      // a rewrite that costs nothing, an input or a constant, is the best
+      // one there is
+      if (config::ignore_machine_cost || costAfter < costBefore) {
         debug () << "[enumerator] successfully synthesized rhs\n";
         ret.emplace_back(R, costAfter, costBefore);
         ACCEPTED++;
@@ -2426,7 +2424,6 @@ vector<Rewrite> Enumerator::solve(llvm::Function &F, llvm::Instruction *I) {
           << ", verified_equiv=" << GOOD
           << ", verify_exceptions=" << VERIFY_EXCEPTIONS
           << ", machine_cost_rejected=" << MACHINE_COST_REJECTED
-          << ", zero_cost_skipped=" << ZERO_COST_SKIPPED
           << ", cost_bound_pruned=" << COST_BOUND_PRUNED
           << ", accepted=" << ACCEPTED
           << ", elapsed_ms=" << DurationMs << "\n";
