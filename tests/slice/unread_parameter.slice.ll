@@ -1,6 +1,6 @@
 ; %y is only read by the freeze, which stays outside the slice because the
 ; call sees it. The slice then has no use for %y, nor for a parameter for %x.
-; CHECK: define i32 @cut(i32 %in0) {
+; CHECK: define i32 @cut(i32 noundef %in0) {
 ; CHECK-NOT: add i32
 
 declare void @use(i32)

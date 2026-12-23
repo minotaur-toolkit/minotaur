@@ -1,13 +1,13 @@
 ; The link between %mid and %join is copied for the phi. What its branch tests
 ; is computed above the link, in a block of the chain, so it is copied as
-; straight-line code. The link above %mid holds no value, but it can be left,
-; so it is kept as a guard.
-; CHECK: 4 instruction(s) in 5 block(s)
-; CHECK: define i32 @cut(i32 %in0, i1 %in1, i32 %in2) {
+; straight-line code. The link above %mid can be left, but its branch tests
+; %e, which has nothing to do with the root, so it is not kept as a guard.
+; CHECK: 4 instruction(s) in 4 block(s)
+; CHECK: define i32 @cut(i32 %in0, i32 %in1) {
 ; CHECK: %icmp0 = icmp sgt i32 %in0, 7
-; CHECK: br i1 %in1, label %bb1, label %sink
-; CHECK: br i1 %icmp0, label %bb2, label %bb3
-; CHECK: %phi3 = phi i32 [ %add2, %bb2 ], [ %mul1, %bb3 ]
+; CHECK: br i1 %icmp0, label %bb1, label %bb2
+; CHECK: %phi3 = phi i32 [ %add2, %bb1 ], [ %mul1, %bb2 ]
+; CHECK-NOT: sink
 
 define i32 @f(i32 %x, i32 %y, i1 %e) {
 entry:

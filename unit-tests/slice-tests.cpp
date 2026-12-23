@@ -330,7 +330,7 @@ TEST(SliceTest, ValueOfOneArmIsAGhostInput) {
       ret i32 %r
     })", "r");
   ASSERT_TRUE(R.Sliced);
-  EXPECT_EQ(signature(R), "define i32 @cut(i1 %in0, i32 %in1, "
+  EXPECT_EQ(signature(R), "define i32 @cut(i1 noundef %in0, i32 %in1, "
                           "i32 \"minotaur-ghost\" %ghost0) {") << R.Text;
 }
 
@@ -353,7 +353,8 @@ TEST(SliceTest, ConditionOfOneArmIsAGhostInput) {
       ret i32 %r
     })", "r");
   ASSERT_TRUE(R.Sliced);
-  EXPECT_NE(signature(R).find("i1 \"minotaur-ghost\""), std::string::npos)
+  EXPECT_NE(signature(R).find("i1 noundef \"minotaur-ghost\""),
+            std::string::npos)
     << R.Text;
 }
 
@@ -424,14 +425,41 @@ const char *GuardedLoop = R"(
 
 TEST(SliceTest, GuardsFarAboveTheRootAreKept) {
   // The loop is only entered when %n is positive and %x is not zero. No
-  // operand of the root comes from up there, but the slice says so anyway.
+  // operand of the root comes from up there, but the slice keeps the test
+  // of %x, which the root divides by.
   auto R = slice(GuardedLoop, "r");
   ASSERT_TRUE(R.Sliced);
-  EXPECT_EQ(count(R.Text, "icmp sgt i32"), 1u) << R.Text;
   EXPECT_EQ(count(R.Text, "icmp ne i32"), 1u) << R.Text;
-  EXPECT_EQ(count(R.Text, "label %sink"), 2u) << R.Text;
+  EXPECT_EQ(count(R.Text, "label %sink"), 1u) << R.Text;
   // the loop's own branch comes after the root and says nothing about it
   EXPECT_EQ(count(R.Text, "icmp slt i32"), 0u) << R.Text;
+}
+
+TEST(SliceTest, AGuardThatTestsUnrelatedValuesIsDropped) {
+  // %n has nothing to do with what the root computes, so knowing that it
+  // is positive is of no use to a rewrite.
+  auto R = slice(GuardedLoop, "r");
+  ASSERT_TRUE(R.Sliced);
+  EXPECT_EQ(count(R.Text, "icmp sgt i32"), 0u) << R.Text;
+
+  // tied to the root through another guard, it is kept
+  auto Tied = slice(R"(
+    define i32 @f(i32 %x, i32 %y, i32 %n) {
+    entry:
+      %pos = icmp sgt i32 %n, 0
+      br i1 %pos, label %check, label %out
+    check:
+      %same = icmp eq i32 %x, %n
+      br i1 %same, label %body, label %out
+    body:
+      %r = udiv i32 %y, %x
+      ret i32 %r
+    out:
+      ret i32 0
+    })", "r");
+  ASSERT_TRUE(Tied.Sliced);
+  EXPECT_EQ(count(Tied.Text, "icmp sgt i32"), 1u) << Tied.Text;
+  EXPECT_EQ(count(Tied.Text, "icmp eq i32"), 1u) << Tied.Text;
 }
 
 TEST(SliceTest, NumberOfGuardsIsLimited) {
@@ -443,9 +471,7 @@ TEST(SliceTest, NumberOfGuardsIsLimited) {
   config::slicer_max_guards = Saved;
   ASSERT_TRUE(One.Sliced);
   ASSERT_TRUE(None.Sliced);
-  // the nearest guard is the one that is kept
   EXPECT_EQ(count(One.Text, "icmp ne i32"), 1u) << One.Text;
-  EXPECT_EQ(count(One.Text, "icmp sgt i32"), 0u) << One.Text;
   EXPECT_EQ(count(None.Text, "br "), 0u) << None.Text;
 }
 
@@ -684,7 +710,7 @@ TEST(SliceTest, HasNoParameterThatNothingReads) {
       ret i32 %r
     })", "r");
   ASSERT_TRUE(R.Sliced);
-  EXPECT_EQ(signature(R), "define i32 @cut(i32 %in0) {") << R.Text;
+  EXPECT_EQ(signature(R), "define i32 @cut(i32 noundef %in0) {") << R.Text;
   EXPECT_EQ(count(R.Text, "add i32"), 0u) << R.Text;
 }
 
@@ -851,6 +877,33 @@ TEST(SliceTest, BlockOrderOfTheFunctionDoesNotChangeTheSlice) {
       %p = add i32 %x, 1
       br label %join
     })");
+}
+
+TEST(SliceTest, ParametersCarryWhatIsKnownAboutTheirValues) {
+  auto R = slice(R"(
+    declare i32 @g()
+    declare float @h()
+    define i32 @f(i32 noundef %b, i1 %c) {
+    entry:
+      %t = call i32 @g(), !range !0
+      %u = call nofpclass(nan inf) float @h()
+      br i1 %c, label %body, label %out
+    body:
+      %v = fptosi float %u to i32
+      %w = select i1 %c, i32 %t, i32 %v
+      %r = add i32 %w, %b
+      ret i32 %r
+    out:
+      ret i32 0
+    }
+    !0 = !{i32 0, i32 10}
+    )", "r");
+  ASSERT_TRUE(R.Sliced);
+  // the branch above the root would have been undefined behaviour on an
+  // undefined %c
+  EXPECT_EQ(signature(R),
+            "define i32 @cut(i1 noundef %in0, float nofpclass(nan inf) %in1, "
+            "i32 range(i32 0, 10) %in2, i32 noundef %in3) {") << R.Text;
 }
 
 TEST(SliceTest, KeepsTheDenormalEnvironment) {

@@ -1,7 +1,7 @@
 ; The call sees a value that depends on what the freeze picked. A copy of the
 ; freeze would pick again, so it stays outside the slice.
 ; CHECK: other code sees the choice of
-; CHECK: define i32 @cut(i32 %in0) {
+; CHECK: define i32 @cut(i32 noundef %in0) {
 ; CHECK: %add0 = add i32 %in0, 1
 ; CHECK-NOT: %add0 = freeze
 

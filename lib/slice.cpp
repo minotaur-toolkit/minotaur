@@ -38,6 +38,9 @@
 // slice reads it, a rewrite must not. A rewrite has to refine the slice for
 // every value of the ghost inputs, so it is right for the true ones.
 //
+// A parameter carries what the function knows about the value it stands
+// for, so that a rewrite may rely on it.
+//
 // What is copied. Only instructions that are a fixed function of their
 // operands. A freeze is one only if nothing outside the slice sees what it
 // picked.
@@ -49,12 +52,15 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/KnownFPClass.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 
 #include <algorithm>
@@ -329,10 +335,12 @@ struct Selection {
 
     // Guards: links that no value needs, but that can be left. The nearest
     // ones say the most about the root.
-    for (unsigned k = 0, guards = 0;
-         k + 1 < chain.size() && k < config::slicer_max_blocks &&
-         guards < config::slicer_max_guards; ++k)
-      guards += !links.count(k) && link(k, true, true);
+    SmallVector<unsigned, 4> guards;
+    for (unsigned k = 0; k + 1 < chain.size() &&
+                         k < config::slicer_max_blocks &&
+                         guards.size() < config::slicer_max_guards; ++k)
+      if (!links.count(k) && link(k, true, true))
+        guards.push_back(k);
 
     // The branches of the copied links decide which way is taken, so what
     // they test is harvested like an operand of the root. The links are
@@ -353,6 +361,37 @@ struct Selection {
           debug() << "[slicer] other code sees the choice of" << *i << "\n";
           changed |= copied.erase(i);
         }
+    }
+
+    // A guard says something about the root only if what it tests is tied
+    // to what the root reads, directly or through other values. One that
+    // tests unrelated values is dropped again.
+    DenseMap<Value*, Value*> tied;
+    auto group = [&](Value *v) {
+      for (Value *next; (next = tied.lookup(v)) && next != v;)
+        v = next;
+      return v;
+    };
+    auto tie = [&](Value *a, Value *b) {
+      if (isa<Instruction>(a) || isa<Argument>(a))
+        tied[group(a)] = group(b);
+    };
+    for (Instruction *i : copied)
+      for (Value *op : i->operands())
+        tie(op, i);
+    for (auto &[bb, link] : below)
+      if (Value *cond = getCondition(bb->getTerminator()))
+        tie(cond, link->lower);
+    for (unsigned k : guards) {
+      if (group(chain[k]) == group(root))
+        continue;
+      for (BasicBlock *bb : links[k]->blocks) {
+        if (above.lookup(bb) == &*links[k])
+          above.erase(bb);
+        if (below.lookup(bb) == &*links[k])
+          below.erase(bb);
+      }
+      links[k].reset();
     }
 
     // Keep only what the root and the copied branches read. An instruction
@@ -613,11 +652,29 @@ Slice::extractExpr(Value &v) {
     mapping[arg] = inputs[idx];
     // an input that does not dominate the root does not exist there
     auto *input_i = dyn_cast<Instruction>(inputs[idx]);
-    if (input_i && !DT.dominates(input_i, root)) {
+    bool ghost = input_i && !DT.dominates(input_i, root);
+    if (ghost)
       arg->addAttr(Attribute::get(ctx, GhostAttribute));
-      setName(arg, "ghost" + to_string(ghosts++));
-    } else {
-      setName(arg, "in" + to_string(reals++));
+    setName(arg, ghost ? "ghost" + to_string(ghosts++)
+                       : "in" + to_string(reals++));
+
+    // What the function knows about an input, the slice knows as well: that
+    // it is well defined, a range for an integer, the classes a floating-
+    // point number cannot be in. For a real input this may rely on the code
+    // that leads to the root.
+    SimplifyQuery known(f.getDataLayout(), &DT, nullptr,
+                        ghost ? nullptr : root);
+    if (isGuaranteedNotToBeUndefOrPoison(inputs[idx], nullptr, known.CtxI,
+                                         &DT))
+      arg->addAttr(Attribute::NoUndef);
+    if (arg->getType()->isIntOrIntVectorTy()) {
+      ConstantRange range = computeConstantRange(inputs[idx], false, known);
+      if (!range.isFullSet() && !range.isEmptySet())
+        arg->addAttr(Attribute::get(ctx, Attribute::Range, range));
+    } else if (FPClassTest classes =
+                 computeKnownFPClass(inputs[idx], fcAllFlags, known)
+                   .getKnownFPClasses(); classes != fcAllFlags) {
+      arg->addAttr(Attribute::getWithNoFPClass(ctx, ~classes & fcAllFlags));
     }
     inputs[idx]->replaceUsesWithIf(arg, [&](Use &use) {
       return place.count(use.getUser());

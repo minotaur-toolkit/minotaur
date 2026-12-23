@@ -45,6 +45,34 @@ public:
   // values that do not exist; set to say that one of them was read
   SmallPtrSet<const Value*, 4> missing;
   mutable bool read_missing = false;
+  // Values that the machine may get wrong: those that would be poison
+  // under conditions it does not model (an overflow that a flag rules out),
+  // and the random results of calls and loads, which keep no promise the
+  // function makes about them. What the function knows about such a value
+  // cannot be tested on a run.
+  SmallPtrSet<const Value*, 16> may_be_poison;
+
+  void noteIfMayBePoison(Instruction &i) {
+    if (i.hasPoisonGeneratingAnnotations() || hasEffects(i) ||
+        any_of(i.operands(), [&](Use &op) { return may_be_poison.count(op); }))
+      may_be_poison.insert(&i);
+  }
+
+  // Whether `value` has the properties that the parameter `arg` claims.
+  static bool hasClaimedProperties(const Argument &arg, Constant *value) {
+    auto *vty = dyn_cast<FixedVectorType>(value->getType());
+    for (unsigned idx = 0; idx < (vty ? vty->getNumElements() : 1); ++idx) {
+      Constant *elem = vty ? value->getAggregateElement(idx) : value;
+      auto range = arg.getRange();
+      if (auto *n = dyn_cast_or_null<ConstantInt>(elem))
+        if (range && !range->contains(n->getValue()))
+          return false;
+      if (auto *fp = dyn_cast_or_null<ConstantFP>(elem))
+        if (fp->getValueAPF().classify() & arg.getNoFPClass())
+          return false;
+    }
+    return true;
+  }
 
   Machine(const DataLayout &DL, mt19937_64 &rng, bool random_effects)
     : DL(DL), rng(rng), random_effects(random_effects) {}
@@ -312,6 +340,10 @@ class Checker {
       Known value = run.get(orig);
       known &= value != nullptr;
       replay.values[&arg] = value;
+      if (value && !run.may_be_poison.count(orig) &&
+          !Machine::hasClaimedProperties(arg, value))
+        return violation(root, s, "an input does not have a property that "
+                                  "its parameter claims");
     }
 
     ++stats.checks;
@@ -353,17 +385,23 @@ class Checker {
       if (!value && arg.getType()->isPointerTy())
         value = Constant::getNullValue(arg.getType());
       machine.values[&arg] = value;
+      if (arg.hasAttribute(Attribute::Range) ||
+          arg.hasAttribute(Attribute::NoFPClass))
+        machine.may_be_poison.insert(&arg);
     }
 
     BasicBlock *bb = &F.getEntryBlock(), *prev = nullptr;
     for (unsigned steps = 0; bb && steps < 400; ++steps) {
       machine.runPhis(bb, prev);
-      for (PHINode &phi : bb->phis())
+      for (PHINode &phi : bb->phis()) {
+        machine.noteIfMayBePoison(phi);
         check(phi, machine);
+      }
       for (Instruction &i : *bb) {
         if (isa<PHINode>(i) || i.isTerminator() || i.getType()->isVoidTy())
           continue;
         machine.values[&i] = machine.eval(i, prev);
+        machine.noteIfMayBePoison(i);
         check(i, machine);
       }
       prev = bb;

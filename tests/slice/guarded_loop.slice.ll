@@ -1,15 +1,15 @@
 ; The loop is only entered when %n is positive and %x is not zero. No operand
-; of the root comes from above the loop, but both links above it can be left,
-; so they are copied as guards: with other inputs the root would not have run.
-; Each test stays in the block that branches on it. The loop's own branch
-; comes after the root and is not part of the slice.
-; CHECK: 3 instruction(s) in 3 block(s)
-; CHECK: %icmp0 = icmp sgt i32 %in0, 0
+; of the root comes from above the loop, but the link that tests %x can be
+; left, so it is copied as a guard: with a zero %x the root would not have
+; run. The test of %n is dropped: %n has nothing to do with what the root
+; computes. The loop's own branch comes after the root and is not part of
+; the slice.
+; CHECK: 2 instruction(s) in 2 block(s)
+; CHECK: %icmp0 = icmp ne i32 %in0, 0
 ; CHECK: br i1 %icmp0, label %bb1, label %sink
-; CHECK: %icmp1 = icmp ne i32 %in1, 0
-; CHECK: br i1 %icmp1, label %bb2, label %sink
-; CHECK: %udiv2 = udiv i32 %in2, %in1
+; CHECK: %udiv1 = udiv i32 %in1, %in0
 ; CHECK-NOT: icmp ult
+; CHECK-NOT: icmp sgt
 
 declare i1 @g()
 define i32 @f(i32 %x, i32 %y, i32 %n) {
