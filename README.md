@@ -119,6 +119,10 @@ Start Redis before using the cache (`redis-server` on Linux, or
 `brew services start redis` on macOS). The examples use localhost port 6379.
 The Docker shell already has Redis running.
 
+### A second solver
+
+Minotaur can ask [cvc5](https://github.com/cvc5/cvc5) when Z3 gives up on a query. Pass the path of a cvc5 binary with `-minotaur-cvc5=<path>`, or set `MINOTAUR_CVC5` for `opt-minotaur.sh`. With `-minotaur-cvc5-first`, cvc5 is asked before Z3; that starts a process for every query and is meant for comparing the two. Queries that cvc5 cannot take, such as those that turn a floating-point number into its bits, stay with Z3.
+
 ### During compilation
 
 For LLVM IR, use `opt` from the same LLVM installation used to build Minotaur:

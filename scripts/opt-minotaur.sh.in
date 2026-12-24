@@ -12,6 +12,8 @@ set -e
 
 #TV_REPORT_DIR=-minotaur-report-dir=@CMAKE_BINARY_DIR@/logs
 TV_SMT_TO=-minotaur-query-to=20000
+# a cvc5 binary to ask when Z3 gives up on a query
+CVC5=${MINOTAUR_CVC5:+-minotaur-cvc5=$MINOTAUR_CVC5}
 DEBUG=true
 
 
@@ -35,6 +37,7 @@ if [[ $SKIP == 0 ]]; then
   -minotaur-debug-codegen=false \
   -minotaur-debug-enumerator=$DEBUG \
   -minotaur-debug-tv=true \
+  $CVC5 \
   #-minotaur-no-infer=true \
   $TV_REPORT_DIR
 else

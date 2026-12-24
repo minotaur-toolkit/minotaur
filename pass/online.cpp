@@ -60,6 +60,17 @@ llvm::cl::opt<unsigned> slice_to(
     llvm::cl::desc("minotaur: timeout per slice"),
     llvm::cl::init(900), llvm::cl::value_desc("s"));
 
+llvm::cl::opt<string> cvc5_path(
+    "minotaur-cvc5",
+    llvm::cl::desc("minotaur: a cvc5 binary to ask when Z3 gives up on a "
+                   "query"),
+    llvm::cl::value_desc("path"));
+
+llvm::cl::opt<bool> cvc5_first(
+    "minotaur-cvc5-first",
+    llvm::cl::desc("minotaur: ask cvc5 before Z3, not after"),
+    llvm::cl::init(false));
+
 llvm::cl::opt<bool> smt_verbose(
     "minotaur-smt-verbose",
     llvm::cl::desc("minotaur: SMT verbose mode"),
@@ -321,6 +332,7 @@ optimize_function(llvm::Function &F, LoopInfo &LI, DominatorTree &DT,
   smt::solver_print_queries(smt_verbose);
 
   smt::set_query_timeout(to_string(smt_to * 1000));
+  smt::set_cvc5(cvc5_path, cvc5_first);
 
   redisContext *ctx = nullptr;
   bool caching = enable_caching;
